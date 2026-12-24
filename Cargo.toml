@@ -1,12 +1,12 @@
 [workspace]
-members = [".", "click-derive"]
+members = [".", "click-derive", "ffi"]
 exclude = ["tests/parity/phase1/rust", "tests/parity/phase2/rust", "tests/parity/phase3/rust"]
 
 [package]
 name = "click-rs"
-version = "1.0.2"
+version = "2.0.0"
 edition = "2021"
-rust-version = "1.70"
+rust-version = "1.71"
 description = "A Rust port of Python's Click library for creating command-line interfaces"
 license = "MIT"
 repository = "https://github.com/mrsaraiva/click-rs"
@@ -19,6 +19,8 @@ exclude = [
     "docs/devel/",
     "tests/parity/",
     "tools/",
+    "ffi/",
+    "bindings/",
 ]
 
 [package.metadata.docs.rs]
@@ -34,8 +36,9 @@ uuid = { version = "1.0", features = ["v4", "std"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 crossterm = "0.28"
 os_pipe = "1.2"
-click-derive = { path = "./click-derive", version = "1.0.0", optional = true }
+click-derive = { path = "./click-derive", version = "2.0.0", optional = true }
 encoding_rs = "0.8"
+sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["fs"] }
@@ -48,7 +51,7 @@ windows-sys = { version = "0.52", features = [
 
 [dev-dependencies]
 tempfile = "3.0"
-click-derive = { path = "./click-derive", version = "1.0.0" }
+click-derive = { path = "./click-derive", version = "2.0.0" }
 
 [features]
 default = ["derive"]

@@ -5,7 +5,6 @@ edition = "2021"
 publish = false
 
 [dependencies]
-click = { path = "../../../.." }
+click = { package = "click-rs", path = "../../../.." }
 
 [workspace]
-

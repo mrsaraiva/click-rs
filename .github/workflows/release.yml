@@ -11,6 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -22,13 +24,55 @@ jobs:
       - name: Tests
         env:
           CARGO_INCREMENTAL: "0"
-        run: cargo test --all-features
+        run: |
+          cargo fmt --all -- --check
+          cargo check --workspace --all-targets
+          cargo test --workspace --all-targets
+          cargo test --workspace --doc
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          git diff --check
+
+  ffi-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install native toolchains
+        run: sudo apt-get update && sudo apt-get install -y clang valgrind
+      - name: Verify generated ABI and native consumers
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          cargo test -p click-ffi
+          cargo test -p click-ffi --features fault-injection
+          cargo clippy -p click-ffi --all-targets --all-features -- -D warnings
+          bash ffi/verify-production.sh
+
+  canonical-combined:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify release evidence tooling
+        run: python3 -m unittest -v tests/canonical_combined/test_release_manifest.py
+      - name: Compile and run the Rust, C, and C++ canonical fixture
+        env:
+          CARGO_INCREMENTAL: "0"
+          CLICK_CANONICAL_EVIDENCE_DIR: ${{ runner.temp }}/click-canonical-evidence
+        run: bash tools/canonical_combined/run.sh
+      - name: Retain release-candidate canonical evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: click-canonical-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/click-canonical-evidence/
+          if-no-files-found: warn
+          retention-days: 90
 
   parity:
     runs-on: ubuntu-latest
-    # Parity vs Python is a dev/PR quality check, not a release gate (and the harness
-    # references the pre-rename `click` package). Non-blocking so releases aren't gated on it.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -51,64 +95,205 @@ jobs:
 
   package:
     runs-on: ubuntu-latest
+    outputs:
+      derive_exists: ${{ steps.derive_check.outputs.exists }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Package (dry run)
+      - name: Check if click-derive version exists on crates.io
+        id: derive_check
+        run: |
+          set -euo pipefail
+          derive_version=$(cargo metadata --no-deps --format-version 1 | \
+            python3 -c "import json,sys; pkgs=json.load(sys.stdin)['packages']; print(next(p['version'] for p in pkgs if p['name']=='click-derive'))")
+          echo "derive_version=$derive_version" >> "$GITHUB_OUTPUT"
+          if curl -sfL -A "release-workflow (https://github.com/mrsaraiva)" "https://crates.io/api/v1/crates/click-derive/${derive_version}"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "click-derive ${derive_version} is not yet published on crates.io; skipping crate packaging"
+          fi
+      - name: Build and checksum release crate
+        if: steps.derive_check.outputs.exists == 'true'
         env:
           CARGO_INCREMENTAL: "0"
-        run: cargo package
+        run: bash tools/release/package_rust.sh "${{ runner.temp }}/click-rust-package"
+      - name: Retain release crate candidate
+        if: steps.derive_check.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: click-rust-package-${{ github.sha }}
+          path: ${{ runner.temp }}/click-rust-package/
+          if-no-files-found: error
+          retention-days: 90
+
+  ffi-build:
+    name: ffi (${{ matrix.target }})
+    needs: [test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu,  os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin,      os: macos-15 }
+          - { target: x86_64-pc-windows-msvc,    os: windows-2022 }
+          - { target: aarch64-pc-windows-msvc,   os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build static + shared libraries
+        run: cargo build --release -p click-ffi --target ${{ matrix.target }}
+      - name: Package click-ffi tarball
+        id: pkg
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          name="click-ffi-${version}-${{ matrix.target }}"
+          out="target/${{ matrix.target }}/release"
+          mkdir -p "pkg/${name}/include" "pkg/${name}/lib"
+          cp ffi/include/click.h ffi/include/click.hpp "pkg/${name}/include/"
+          for f in libclick_ffi.a libclick_ffi.so libclick_ffi.dylib \
+                   click_ffi.lib click_ffi.dll click_ffi.dll.lib; do
+            if [ -f "${out}/${f}" ]; then cp "${out}/${f}" "pkg/${name}/lib/"; fi
+          done
+          find "pkg/${name}/lib" -maxdepth 1 -type f -print -quit | grep -q .
+          cp LICENSE "pkg/${name}/" 2>/dev/null || true
+          tar -C pkg -czf "${name}.tar.gz" "${name}"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          tar -tzf "${name}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffi-${{ matrix.target }}
+          path: ${{ steps.pkg.outputs.name }}.tar.gz
+          if-no-files-found: error
 
   publish:
     runs-on: ubuntu-latest
     permissions:
       id-token: write
       contents: read
-    needs: [test, package]
+    needs: [test, ffi-native, canonical-combined, parity, package]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Download checksummed crate candidate
+        if: needs.package.outputs.derive_exists == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: click-rust-package-${{ github.sha }}
+          path: ${{ runner.temp }}/click-rust-package
       - name: Read crate version
         id: crate_version
         run: |
           set -euo pipefail
           version=$(cargo metadata --no-deps --format-version 1 | \
             python3 -c "import json,sys; pkgs=json.load(sys.stdin)['packages']; print(next(p['version'] for p in pkgs if p['name']=='click-rs'))")
+          derive_version=$(cargo metadata --no-deps --format-version 1 | \
+            python3 -c "import json,sys; pkgs=json.load(sys.stdin)['packages']; print(next(p['version'] for p in pkgs if p['name']=='click-derive'))")
+          expected_tag="v$version"
+          if [[ "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
+            echo "release tag $GITHUB_REF_NAME does not match crate version $expected_tag" >&2
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "derive_version=$derive_version" >> "$GITHUB_OUTPUT"
+      - name: Verify candidate and reproduce it in a clean job
+        if: needs.package.outputs.derive_exists == 'true'
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -euo pipefail
+          version="${{ steps.crate_version.outputs.version }}"
+          candidate_dir="${{ runner.temp }}/click-rust-package"
+          python3 tools/release/artifact_manifest.py verify \
+            --root "$candidate_dir" --manifest "$candidate_dir/checksums.json"
+          bash tools/release/package_rust.sh "${{ runner.temp }}/click-rust-package-second"
+          cmp \
+            "$candidate_dir/click-rs-$version.crate" \
+            "${{ runner.temp }}/click-rust-package-second/click-rs-$version.crate"
       - name: Check if version exists on crates.io
         id: version_check
         run: |
           set -euo pipefail
           version="${{ steps.crate_version.outputs.version }}"
+          derive_version="${{ steps.crate_version.outputs.derive_version }}"
           if curl -sfL -A "release-workflow (https://github.com/mrsaraiva)" "https://crates.io/api/v1/crates/click-rs/${version}"; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Skip publish (version exists)
-        if: steps.version_check.outputs.exists == 'true'
-        run: echo "crate version already published; skipping cargo publish"
+          if curl -sfL -A "release-workflow (https://github.com/mrsaraiva)" "https://crates.io/api/v1/crates/click-derive/${derive_version}"; then
+            echo "derive_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "derive_exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Skip publish (version exists or click-derive missing)
+        if: steps.version_check.outputs.exists == 'true' || steps.version_check.outputs.derive_exists != 'true'
+        run: |
+          echo "skipping cargo publish (click-rs exists=${{ steps.version_check.outputs.exists }}, click-derive exists=${{ steps.version_check.outputs.derive_exists }})"
+          if [[ "${{ steps.version_check.outputs.derive_exists }}" != "true" ]]; then
+            echo "publish click-derive v${{ steps.crate_version.outputs.derive_version }} first, then click-rs v${{ steps.crate_version.outputs.version }}"
+          fi
       - name: Authenticate with crates.io
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
-        if: steps.version_check.outputs.exists != 'true'
-      # NOTE: click-derive must already be published to crates.io (it is a dependency of
-      # click-rs). Publish it once manually, then this workflow publishes click-rs on tags.
+        if: steps.version_check.outputs.exists != 'true' && steps.version_check.outputs.derive_exists == 'true'
       - name: Publish to crates.io
         env:
           CARGO_INCREMENTAL: "0"
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish -p click-rs --locked
-        if: steps.version_check.outputs.exists != 'true'
+        if: steps.version_check.outputs.exists != 'true' && steps.version_check.outputs.derive_exists == 'true'
+      - name: Verify published crate bytes
+        if: steps.version_check.outputs.exists != 'true' && steps.version_check.outputs.derive_exists == 'true'
+        run: |
+          set -euo pipefail
+          version="${{ steps.crate_version.outputs.version }}"
+          candidate="${{ runner.temp }}/click-rust-package/click-rs-$version.crate"
+          published="${{ runner.temp }}/click-rs-$version-published.crate"
+          for attempt in {1..12}; do
+            if curl -fsSL -A "release-workflow (https://github.com/mrsaraiva)" \
+                "https://crates.io/api/v1/crates/click-rs/$version/download" \
+                -o "$published" && cmp "$candidate" "$published"; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "published crate bytes do not match the retained candidate" >&2
+          exit 1
 
   create-release:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    needs: [test, package, publish]
+    needs: [test, ffi-native, canonical-combined, parity, package, ffi-build]
     steps:
       - uses: actions/checkout@v4
+      - name: Download FFI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ffi-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS

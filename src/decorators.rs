@@ -1,27 +1,31 @@
+// Command callbacks deliberately receive the explicit Arc of a thread-confined
+// context so pass-context adapters never recover it from TLS.
+#![allow(clippy::arc_with_non_send_sync)]
+
 //! Decorator-like convenience helpers.
 //!
 //! Python Click exposes a decorator factory `make_pass_decorator()` that creates
-//! decorators to pass a context object (stored on `Context.obj`) into callbacks.
+//! decorators to pass a Rust-only resource from the context into callbacks.
 //!
 //! Rust doesn't have function decorators, so click-rs provides a small adapter
-//! that converts a function `Fn(&T, &Context)` into a standard `CommandCallback`
-//! (`Fn(&Context)`), looking up `T` from the context.
+//! that converts a function `Fn(&T, &Context)` into a standard `CommandCallback`,
+//! looking up `T` from the explicitly retained invocation context.
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use crate::command::CommandCallback;
 use crate::context::Context;
 use crate::error::{ClickError, Result};
+use crate::value::ClickValue;
 
-/// A decorator factory for passing a context object of type `T` to a callback.
+/// A decorator factory for passing a process-local resource of type `T` to a callback.
 ///
 /// Create one with [`make_pass_decorator`], then call [`PassDecorator::decorate`]
 /// to wrap a function that expects `&T`.
 ///
-/// This matches the most common Click usage (ensure = false). Unlike Python,
-/// click-rs callbacks receive `&Context` (not `&mut Context`), so this helper
-/// does not support "ensure" semantics that would create and store an object
-/// if it is missing.
+/// Resources are stored outside [`ClickValue`] semantics under their Rust type
+/// name and are never projected into snapshots or foreign bindings.
 pub struct PassDecorator<T> {
     _marker: PhantomData<T>,
 }
@@ -40,29 +44,35 @@ pub struct PassDecorator<T> {
 ///
 /// let cb = make_pass_decorator::<AppState>().decorate(|state, _ctx| {
 ///     assert_eq!(state.value, 123);
-///     Ok(())
+///     Ok(().into())
 /// });
 ///
-/// let ctx = ContextBuilder::new().obj(AppState { value: 123 }).build();
+/// let ctx = std::sync::Arc::new(
+///     ContextBuilder::new()
+///         .resource(std::any::type_name::<AppState>(), AppState { value: 123 })
+///         .build(),
+/// );
 /// cb(&ctx).unwrap();
 /// ```
-pub fn make_pass_decorator<T: 'static>() -> PassDecorator<T> {
+pub fn make_pass_decorator<T: Send + Sync + 'static>() -> PassDecorator<T> {
     PassDecorator {
         _marker: PhantomData,
     }
 }
 
-impl<T: 'static> PassDecorator<T> {
+impl<T: Send + Sync + 'static> PassDecorator<T> {
     /// Wrap a function that expects `&T` into a click-rs [`CommandCallback`].
     pub fn decorate<F>(self, f: F) -> CommandCallback
     where
-        F: Fn(&T, &Context) -> Result<()> + Send + Sync + 'static,
+        F: Fn(&T, &Context) -> Result<ClickValue> + Send + Sync + 'static,
     {
-        Box::new(move |ctx: &Context| {
-            let obj = ctx.find_obj::<T>().ok_or_else(|| {
-                ClickError::usage("Missing context object for make_pass_decorator().")
-            })?;
-            f(obj, ctx)
+        Box::new(move |ctx: &Arc<Context>| {
+            let resource = ctx
+                .get_resource::<T>(std::any::type_name::<T>())
+                .ok_or_else(|| {
+                    ClickError::usage("Missing typed resource for make_pass_decorator().")
+                })?;
+            f(resource, ctx.as_ref())
         })
     }
 }
@@ -71,7 +81,6 @@ impl<T: 'static> PassDecorator<T> {
 mod tests {
     use super::*;
     use crate::context::ContextBuilder;
-    use std::sync::Arc;
 
     #[derive(Debug)]
     struct AppState {
@@ -82,10 +91,14 @@ mod tests {
     fn test_make_pass_decorator_passes_obj() {
         let cb = make_pass_decorator::<AppState>().decorate(|state, _ctx| {
             assert_eq!(state.value, 7);
-            Ok(())
+            Ok(ClickValue::Null)
         });
 
-        let ctx = ContextBuilder::new().obj(AppState { value: 7 }).build();
+        let ctx = Arc::new(
+            ContextBuilder::new()
+                .resource(std::any::type_name::<AppState>(), AppState { value: 7 })
+                .build(),
+        );
         cb(&ctx).unwrap();
     }
 
@@ -93,11 +106,15 @@ mod tests {
     fn test_make_pass_decorator_finds_obj_from_parent() {
         let cb = make_pass_decorator::<AppState>().decorate(|state, _ctx| {
             assert_eq!(state.value, 9);
-            Ok(())
+            Ok(ClickValue::Null)
         });
 
-        let parent = Arc::new(ContextBuilder::new().obj(AppState { value: 9 }).build());
-        let child = ContextBuilder::new().parent(parent).build();
+        let parent = Arc::new(
+            ContextBuilder::new()
+                .resource(std::any::type_name::<AppState>(), AppState { value: 9 })
+                .build(),
+        );
+        let child = Arc::new(ContextBuilder::new().parent(parent).build());
         cb(&child).unwrap();
     }
 }

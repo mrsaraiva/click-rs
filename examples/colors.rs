@@ -5,7 +5,9 @@
 //!
 //! Equivalent to Python Click's examples/colors/colors.py
 
-use click::{echo, style, Color, Command, Context, Result};
+use std::sync::Arc;
+
+use click::{echo, style, ClickValue, Color, Command, Context, Result};
 
 /// All available colors to demonstrate.
 const ALL_COLORS: &[(&str, Color)] = &[
@@ -40,7 +42,7 @@ fn build_command() -> Command {
 }
 
 /// The callback that prints colored text.
-fn cli_callback(_ctx: &Context) -> Result<()> {
+fn cli_callback(_ctx: &Arc<Context>) -> Result<ClickValue> {
     // Print each color with foreground only
     for (name, color) in ALL_COLORS {
         let text = format!("I am colored {}", name);
@@ -132,7 +134,7 @@ fn cli_callback(_ctx: &Context) -> Result<()> {
     );
     echo(&underlined, true, false, None);
 
-    Ok(())
+    Ok(ClickValue::Null)
 }
 
 fn main() {

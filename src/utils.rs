@@ -729,7 +729,7 @@ fn split_pattern_path(pattern: &str) -> (String, String) {
         .unwrap_or(pattern.len());
 
     let prefix = &pattern[..glob_start];
-    let last_sep = prefix.rfind(|c| c == '/' || c == '\\');
+    let last_sep = prefix.rfind(['/', '\\']);
 
     match last_sep {
         Some(idx) => (pattern[..idx].to_string(), pattern[idx + 1..].to_string()),
@@ -1014,8 +1014,8 @@ mod tests {
     fn test_home_dir() {
         // Should return Some on most systems
         let home = home_dir();
-        if home.is_some() {
-            assert!(home.unwrap().exists() || env::var("HOME").is_ok());
+        if let Some(home) = home {
+            assert!(home.exists() || env::var("HOME").is_ok());
         }
     }
 

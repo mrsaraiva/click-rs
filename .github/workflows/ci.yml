@@ -1,0 +1,134 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.71.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: msrv-1.71
+      - name: Check declared core MSRV
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo check -p click-rs --lib --no-default-features --locked
+
+  ffi-msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ffi-msrv-1.85
+      - name: Check declared FFI build MSRV
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo check -p click-ffi --lib --locked
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check, test, and lint workspace
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          cargo fmt --all -- --check
+          cargo check --workspace --all-targets
+          cargo test --workspace --all-targets
+          cargo test --workspace --doc
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          git diff --check
+
+  ffi-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native verification tools
+        run: sudo apt-get update && sudo apt-get install -y clang valgrind
+      - name: Verify generated header and native ownership contracts
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          cargo test -p click-ffi
+          cargo test -p click-ffi --features fault-injection
+          cargo clippy -p click-ffi --all-targets --all-features -- -D warnings
+          bash ffi/verify-production.sh
+
+  canonical-combined:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: canonical-combined
+      - name: Verify release evidence tooling
+        run: python3 -m unittest -v tests/canonical_combined/test_release_manifest.py
+      - name: Compile and run the Rust, C, and C++ canonical fixture
+        env:
+          CARGO_INCREMENTAL: "0"
+          CLICK_CANONICAL_EVIDENCE_DIR: ${{ runner.temp }}/click-canonical-evidence
+        run: bash tools/canonical_combined/run.sh
+      - name: Retain canonical evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: click-canonical-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/click-canonical-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and checksum the published crate
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: bash tools/release/package_rust.sh "${{ runner.temp }}/click-rust-package"
+      - name: Retain Rust package candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: click-rust-package-${{ github.sha }}
+          path: ${{ runner.temp }}/click-rust-package/
+          if-no-files-found: error
+          retention-days: 14
+
+  python-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install parity dependencies
+        run: python3 -m pip install -r tests/parity/requirements.txt
+      - name: Run Python-to-Rust parity suites
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          for phase in phase1 phase2 phase3 phase4 phase5 phase6; do
+            bash tests/parity/run_parity.sh "$phase" all
+          done

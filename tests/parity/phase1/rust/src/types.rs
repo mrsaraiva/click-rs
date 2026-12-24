@@ -78,8 +78,8 @@ fn test_int() {
         "0",
         "42",
         "-42",
-        "2147483647",  // i32 max
-        "-2147483648", // i32 min
+        "2147483647",          // i32 max
+        "-2147483648",         // i32 min
         "9223372036854775807", // i64 max
         "abc",
         "12.5",
@@ -156,7 +156,11 @@ fn test_bool() {
     for val in &true_values {
         let result = BOOL.convert(val);
         match result {
-            Ok(v) => println!("convert({}) -> {}", py_repr(val), if v { "True" } else { "False" }),
+            Ok(v) => println!(
+                "convert({}) -> {}",
+                py_repr(val),
+                if v { "True" } else { "False" }
+            ),
             Err(e) => println!("convert({}) -> ERROR: {}", py_repr(val), e),
         }
     }
@@ -165,7 +169,11 @@ fn test_bool() {
     for val in &false_values {
         let result = BOOL.convert(val);
         match result {
-            Ok(v) => println!("convert({}) -> {}", py_repr(val), if v { "True" } else { "False" }),
+            Ok(v) => println!(
+                "convert({}) -> {}",
+                py_repr(val),
+                if v { "True" } else { "False" }
+            ),
             Err(e) => println!("convert({}) -> ERROR: {}", py_repr(val), e),
         }
     }
@@ -174,7 +182,11 @@ fn test_bool() {
     for val in &invalid_values {
         let result = BOOL.convert(val);
         match result {
-            Ok(v) => println!("convert({}) -> {}", py_repr(val), if v { "True" } else { "False" }),
+            Ok(v) => println!(
+                "convert({}) -> {}",
+                py_repr(val),
+                if v { "True" } else { "False" }
+            ),
             Err(e) => println!("convert({}) -> ERROR: {}", py_repr(val), e),
         }
     }
@@ -413,9 +425,9 @@ fn test_datetime() {
         "2024-01-15",
         "2024-01-15T10:30:00",
         "2024-01-15 10:30:00",
-        "2024-13-01",   // Invalid month
+        "2024-13-01", // Invalid month
         "not-a-date",
-        "2024/01/15",   // Wrong format
+        "2024/01/15", // Wrong format
     ];
     for val in test_cases {
         let result = dt_type.convert(val);
@@ -443,9 +455,9 @@ fn test_uuid() {
     println!("\n=== UUID ===");
 
     let test_cases = [
-        "550e8400-e29b-41d4-a716-446655440000",       // Standard format
-        "550E8400-E29B-41D4-A716-446655440000",       // Uppercase
-        "550e8400e29b41d4a716446655440000",           // No dashes
+        "550e8400-e29b-41d4-a716-446655440000", // Standard format
+        "550E8400-E29B-41D4-A716-446655440000", // Uppercase
+        "550e8400e29b41d4a716446655440000",     // No dashes
         "not-a-uuid",
         "",
         "550e8400-e29b-41d4-a716",                    // Too short
@@ -466,7 +478,8 @@ fn test_tuple() {
 
     // (str, int)
     println!("# Tuple([str, int]):");
-    let tuple_type = TupleType::new(["string", "int"]);
+    let tuple_type = TupleType::new(["string", "int"])
+        .expect("the parity tuple uses only supported built-in element types");
     // Python passes tuples of strings to convert
     // ("hello", "42") -> ('hello', 42)
     // We need to match Python's output format
@@ -502,7 +515,8 @@ fn test_tuple() {
 
     // Wrong arity
     println!("# Tuple([str, int, float]) - wrong arity:");
-    let tuple_type = TupleType::new(["string", "int", "float"]);
+    let tuple_type = TupleType::new(["string", "int", "float"])
+        .expect("the parity tuple uses only supported built-in element types");
     // 2 values for 3-tuple
     let result = tuple_type.convert_values(&["a", "1"]);
     if result.is_err() {
@@ -516,7 +530,7 @@ fn test_tuple() {
 
     // (int, int, int)
     println!("# Tuple([int, int, int]):");
-    let tuple_type = TupleType::ints(3);
+    let tuple_type = TupleType::ints(3).expect("the parity tuple arity is nonzero");
     let test_cases = [
         (vec!["1", "2", "3"], "('1', '2', '3')"),
         (vec!["0", "0", "0"], "('0', '0', '0')"),

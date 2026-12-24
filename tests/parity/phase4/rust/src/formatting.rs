@@ -21,4 +21,3 @@ fn test_wrap_text() {
     println!("# preserves newlines:");
     println!("  wrapped: {}", py_repr(&wrapped2));
 }
-

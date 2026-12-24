@@ -88,7 +88,10 @@ fn test_option_flags() {
     println!("name: {}", opt.name());
     println!("is_flag: {}", opt.is_flag);
     println!("is_bool_flag: {}", click_style_is_bool_flag(&opt));
-    println!("flag_value: {}", opt.flag_value.as_deref().unwrap_or("None"));
+    println!(
+        "flag_value: {}",
+        opt.flag_value.as_deref().unwrap_or("None")
+    );
 
     // Boolean flag with secondary
     println!("# Boolean flag --flag/--no-flag:");
@@ -146,7 +149,9 @@ fn test_option_help_record() {
 
     // Option with short
     println!("# Option -n/--name:");
-    let opt = ClickOption::new(&["-n", "--name"]).help("Your name").build();
+    let opt = ClickOption::new(&["-n", "--name"])
+        .help("Your name")
+        .build();
     if let Some((opts, help)) = opt.get_help_record() {
         println!("opts: {}", opts);
         println!("help: {}", help);
@@ -188,7 +193,7 @@ fn test_option_help_record() {
     // Option with default (show_default)
     println!("# Option with default:");
     let opt = ClickOption::new(&["--count"])
-        .type_any(click::INT)
+        .type_(click::INT)
         .default("10")
         .show_default()
         .help("Item count")
@@ -346,9 +351,7 @@ fn test_option_metavar() {
 
     // Integer type
     println!("# Integer type:");
-    let opt = ClickOption::new(&["--count"])
-        .type_any(click::INT)
-        .build();
+    let opt = ClickOption::new(&["--count"]).type_(click::INT).build();
     if let Some((opts, _)) = opt.get_help_record() {
         println!("opts: {}", opts);
     }

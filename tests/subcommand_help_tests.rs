@@ -1,17 +1,21 @@
-//! Regression tests: `--help` on a subcommand must render that subcommand's
-//! help text instead of propagating Exit{0} silently (which made
-//! `app subcmd --help` print nothing and exit 0).
+//! Regression tests: `--help` on a subcommand must return that subcommand's
+//! structured help text instead of propagating `Exit { code: 0 }` without a
+//! payload.
 //!
 //! Bug history: Group::invoke forwarded the subcommand's make_context
-//! Exit{0} with `?`, so only the ROOT --help (handled in Command::main)
-//! ever printed anything. Fixed in 1.0.1.
+//! `Exit { code: 0 }` with `?`, so only root help could recover the text.
 
 use click::command::Command;
 use click::context::Context;
 use click::group::{CommandLike, Group};
 use click::option::ClickOption;
+use click::{ClickError, ClickValue};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-fn build_cli() -> Group {
+fn build_cli() -> (Group, Arc<AtomicBool>) {
+    let callback_called = Arc::new(AtomicBool::new(false));
+    let callback_called_clone = Arc::clone(&callback_called);
     let sub = Command::new("deploy")
         .help("Deploy a topology to the server.")
         .option(
@@ -19,32 +23,39 @@ fn build_cli() -> Group {
                 .help("Workspace source directory")
                 .build(),
         )
-        .callback(|_ctx: &Context| Ok(()))
+        .callback(move |_ctx: &Arc<Context>| {
+            callback_called_clone.store(true, Ordering::SeqCst);
+            Ok(ClickValue::Null)
+        })
         .build();
 
-    Group::new("podium").command(sub).build()
+    (Group::new("podium").command(sub).build(), callback_called)
 }
 
-/// Capturing stdout of `println!` from the same process requires a child
-/// process; instead assert at the API seam: invoking the group with
-/// `<sub> --help` must return Ok(()) (help-printed path), NOT Exit{0} or
-/// any other error, and must not invoke the callback.
+/// Invoking the group with `<sub> --help` must return structured help, not a
+/// payload-free exit signal, and must not invoke the callback.
 #[test]
-fn subcommand_help_returns_ok_not_silent_exit() {
-    let cli = build_cli();
+fn subcommand_help_returns_structured_payload() {
+    let (cli, callback_called) = build_cli();
     let result = cli.main(vec!["deploy".to_string(), "--help".to_string()]);
+
+    let help = match result {
+        Err(ClickError::HelpRequested { help }) => help,
+        other => panic!("subcommand --help must return structured help, got: {other:?}"),
+    };
     assert!(
-        result.is_ok(),
-        "subcommand --help must resolve to the printed-help Ok path, got: {result:?}"
+        help.contains("Usage: podium deploy") && help.contains("--workspace-directory"),
+        "structured help must contain the subcommand usage and options, got:\n{help}"
     );
+    assert!(!callback_called.load(Ordering::SeqCst));
 }
 
 /// The help text itself must be renderable for a subcommand with its full
-/// command path (this is what Group::invoke prints on Exit{0}).
+/// command path (the payload `Group::invoke` returns for structured help).
 #[test]
 fn subcommand_help_text_is_nonempty_and_has_usage() {
-    let cli = build_cli();
-    // Render exactly what the Exit{0} handler renders.
+    let (cli, _) = build_cli();
+    // Render exactly what the structured help handler returns.
     let ctx = click::context::ContextBuilder::new()
         .info_name("podium deploy")
         .build();

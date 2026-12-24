@@ -2,7 +2,7 @@
 //!
 //! Equivalent to Python Click's examples/validation/validation.py
 
-use click::{echo, run, Result, TypeConverter};
+use click::{echo, run, ClickValue, Result, TypeConverter};
 
 /// A URL parameter type that validates HTTP/HTTPS URLs.
 #[derive(Debug, Clone)]
@@ -45,7 +45,7 @@ impl std::fmt::Display for ParsedUrl {
 }
 
 impl TypeConverter for UrlType {
-    type Value = ParsedUrl;
+    type Value = ClickValue;
 
     fn name(&self) -> &str {
         "URL"
@@ -59,12 +59,35 @@ impl TypeConverter for UrlType {
                 parsed.scheme
             ));
         }
-        Ok(parsed)
+        ClickValue::map(vec![
+            ("scheme".to_string(), parsed.scheme.into()),
+            ("netloc".to_string(), parsed.netloc.into()),
+            ("path".to_string(), parsed.path.into()),
+        ])
+        .map_err(|error| error.to_string())
     }
 
     fn get_metavar(&self) -> Option<String> {
         Some("URL".to_string())
     }
+}
+
+fn parsed_url_display(value: &ClickValue) -> Option<String> {
+    let entries = value.as_map()?;
+    let field = |name: &str| {
+        entries
+            .iter()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, value)| value.as_str())
+    };
+    Some(
+        ParsedUrl {
+            scheme: field("scheme")?.to_owned(),
+            netloc: field("netloc")?.to_owned(),
+            path: field("path")?.to_owned(),
+        }
+        .to_string(),
+    )
 }
 
 fn validate_count(value: &String) -> std::result::Result<(), String> {
@@ -94,12 +117,18 @@ fn validation(
         validate = validate_count
     )]
     count: String,
-    #[option(long, help = "A mysterious parameter.", validate = validate_foo)] foo: Option<String>,
-    #[option(long, help = "A URL", type = UrlType)] url: Option<ParsedUrl>,
-) -> Result<()> {
+    #[option(
+        long = "foo",
+        dest = "mysterious_value",
+        help = "A mysterious parameter.",
+        validate = validate_foo
+    )]
+    mysterious_value: Option<String>,
+    #[option(long, help = "A URL", custom_type = UrlType)] url: Option<ClickValue>,
+) -> Result<ClickValue> {
     echo(&format!("count: {}", count), true, false, None);
     echo(
-        &format!("foo: {}", foo.as_deref().unwrap_or("None")),
+        &format!("foo: {}", mysterious_value.as_deref().unwrap_or("None")),
         true,
         false,
         None,
@@ -107,14 +136,15 @@ fn validation(
     echo(
         &format!(
             "url: {}",
-            url.map(|parsed| parsed.to_string())
+            url.as_ref()
+                .and_then(parsed_url_display)
                 .unwrap_or_else(|| "None".to_string())
         ),
         true,
         false,
         None,
     );
-    Ok(())
+    Ok(ClickValue::Null)
 }
 
 fn main() {

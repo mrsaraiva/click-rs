@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>ClickRs</AssemblyName>
+    <RootNamespace>ClickRs</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+    <PackageId>ClickRs.Native</PackageId>
+    <Title>click-rs native bindings for .NET</Title>
+    <Description>Safe .NET 10 bindings for click-rs command graphs and structured invocation.</Description>
+    <PackageTags>cli;click;native;ffi</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryUrl>https://github.com/mrsaraiva/click-rs</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="README.md" />
+    <None Include="../../../../LICENSE" Pack="true" PackagePath="" />
+    <InternalsVisibleTo Include="ClickRs.Tests" />
+  </ItemGroup>
+</Project>

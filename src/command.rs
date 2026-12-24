@@ -1,3 +1,7 @@
+// Invocation contexts are intentionally thread-confined, while command callbacks
+// receive an explicit retained Arc so derived handlers never infer context via TLS.
+#![allow(clippy::arc_with_non_send_sync)]
+
 //! Command building block for click-rs.
 //!
 //! This module provides the [`Command`] struct, which is the basic building block
@@ -15,6 +19,7 @@
 //! use click::context::Context;
 //! use click::option::ClickOption;
 //! use click::argument::Argument;
+//! use click::value::ClickValue;
 //!
 //! let cmd = Command::new("greet")
 //!     .help("Greet someone by name")
@@ -31,7 +36,7 @@
 //!     )
 //!     .callback(|ctx| {
 //!         // Access parsed values from ctx.params()
-//!         Ok(())
+//!         Ok(ClickValue::Null)
 //!     })
 //!     .build();
 //!
@@ -40,16 +45,180 @@
 //! ```
 
 use std::collections::HashMap;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
+use uuid::Uuid;
 
 use crate::argument::Argument;
-use crate::context::{pop_context, push_context, Context, ContextBuilder};
-use crate::error::{ClickError, ErrorContext};
+use crate::context::{enter_context, finish_context, Context, ContextBuilder};
+use crate::error::{CancellationStage, ClickError, ConfigurationError, ErrorContext};
+use crate::host::{
+    ContextGenerationId, InteractiveOperationId, InteractiveRequest, InteractiveResponse,
+    InvocationLimits, PromptDeliveryToken, PromptKind,
+};
 use crate::option::ClickOption;
+use crate::output::{OutputLimitExceeded, OutputTransaction};
 use crate::parameter::{Nargs, Parameter};
 use crate::parser::{OptionAction, OptionParser, ParsedValue, NARGS_OPTIONAL};
 use crate::source::ParameterSource;
-use crate::termui;
+use crate::types::{TypeConversionContext, TypeConversionError};
+use crate::value::ClickValue;
+
+fn request_prompt_text(
+    context: &Context,
+    prompt: String,
+    hidden: bool,
+    prompt_kind: PromptKind,
+) -> Result<PromptText, ClickError> {
+    let transaction = context.output().begin_transaction();
+    let reservation = context
+        .reserve_interactive_prompt(prompt.as_bytes().to_vec())
+        .map_err(prompt_output_limit_error)?;
+    let operation_id =
+        InteractiveOperationId::new(context.next_host_operation_id()?).map_err(|_| {
+            ClickError::HostProtocolError {
+                family: "Interactive",
+                operation: "AllocateOperation",
+                violation: "allocated host operation ID was zero",
+            }
+        })?;
+    let prompt_delivery_token = PromptDeliveryToken::new(context.next_prompt_delivery_id()?)
+        .map_err(|_| ClickError::HostProtocolError {
+            family: "Interactive",
+            operation: "AllocatePrompt",
+            violation: "allocated prompt delivery token was zero",
+        })?;
+    let context_generation_id =
+        ContextGenerationId::new(context.context_generation_id()).map_err(|_| {
+            ClickError::HostProtocolError {
+                family: "Interactive",
+                operation: "AllocateContextGeneration",
+                violation: "context generation ID was zero",
+            }
+        })?;
+    let maximum_response_bytes = context.invocation_limits().line_response_bytes;
+    let request = if hidden {
+        InteractiveRequest::ReadHidden {
+            prompt,
+            operation_id,
+            prompt_kind,
+            prompt_delivery_token,
+            maximum_response_bytes,
+            terminal: context.terminal(),
+            context_generation_id,
+        }
+    } else {
+        InteractiveRequest::ReadLine {
+            prompt,
+            operation_id,
+            prompt_kind,
+            prompt_delivery_token,
+            maximum_response_bytes,
+            terminal: context.terminal(),
+            context_generation_id,
+        }
+    };
+    let exchange = context.host().request_interactive(&request);
+    reservation
+        .finish(exchange.delivery().confirmed_prefix_bytes())
+        .map_err(prompt_output_limit_error)?;
+    let response = exchange.into_result()?;
+    match response {
+        InteractiveResponse::Hidden(value) if hidden => Ok(PromptText { value, transaction }),
+        InteractiveResponse::Line(value) if !hidden => Ok(PromptText { value, transaction }),
+        InteractiveResponse::Eof | InteractiveResponse::Interrupt => {
+            transaction.commit();
+            Err(ClickError::abort())
+        }
+        InteractiveResponse::Cancelled => Err(ClickError::abort()),
+        _ => Err(ClickError::HostProtocolError {
+            family: "Interactive",
+            operation: request.operation().as_str(),
+            violation: "validated response variant changed before consumption",
+        }),
+    }
+}
+
+struct PromptText {
+    value: String,
+    transaction: OutputTransaction,
+}
+
+fn prompt_output_limit_error(error: OutputLimitExceeded) -> ClickError {
+    if error.attempted_events > error.maximum_events {
+        ClickError::HostResponseLimitExceeded {
+            family: "Output",
+            operation: "RecordPrompt",
+            actual: error.attempted_events,
+            maximum: error.maximum_events,
+            message: "output event limit exceeded before interactive host dispatch".to_string(),
+        }
+    } else {
+        ClickError::HostResponseLimitExceeded {
+            family: "Output",
+            operation: "RecordPrompt",
+            actual: error.attempted_bytes,
+            maximum: error.maximum_bytes,
+            message: "output byte limit exceeded before interactive host dispatch".to_string(),
+        }
+    }
+}
+
+fn parameter_conversion_error(
+    error: TypeConversionError,
+    parameter_name: String,
+    context: ErrorContext,
+) -> ClickError {
+    match error {
+        TypeConversionError::InvalidValue(message) => {
+            ClickError::bad_parameter_named(message, parameter_name).with_context(context)
+        }
+        TypeConversionError::Click(error) => error,
+    }
+}
+
+fn check_cancellation(context: &Context, stage: CancellationStage) -> Result<(), ClickError> {
+    context.check_cancellation(stage)
+}
+
+fn run_cancellable<T>(
+    context: &Context,
+    before: CancellationStage,
+    after: CancellationStage,
+    operation: impl FnOnce() -> T,
+) -> Result<T, ClickError> {
+    check_cancellation(context, before)?;
+    let result = catch_unwind(AssertUnwindSafe(operation));
+    check_cancellation(context, after)?;
+    match result {
+        Ok(value) => Ok(value),
+        Err(payload) => resume_unwind(payload),
+    }
+}
+
+fn accept_parameter_value(context: &Context, value: ClickValue) -> Result<ClickValue, ClickError> {
+    run_cancellable(
+        context,
+        CancellationStage::BeforeConverter,
+        CancellationStage::AfterConverter,
+        || value,
+    )
+}
+
+fn type_conversion_context(context: &Context) -> Result<TypeConversionContext<'_>, ClickError> {
+    TypeConversionContext::new(
+        context.logical_cwd(),
+        context.host().filesystem().map(Arc::as_ref),
+        context.path_byte_limit(),
+    )
+    .map_err(|error| ClickError::HostResponseLimitExceeded {
+        family: "Invocation",
+        operation: "ConvertParameter",
+        actual: context.path_byte_limit(),
+        maximum: InvocationLimits::HARD.path_bytes,
+        message: error.to_string(),
+    })
+}
 
 // =============================================================================
 // CommandCallback Type
@@ -57,9 +226,12 @@ use crate::termui;
 
 /// Type for command callbacks.
 ///
-/// The callback receives a reference to the [`Context`] containing parsed
-/// parameter values and returns a `Result` indicating success or failure.
-pub type CommandCallback = Box<dyn Fn(&Context) -> Result<(), ClickError> + Send + Sync>;
+/// The callback receives an explicitly retained invocation context containing
+/// parsed parameter values and returns a semantic Click result. Passing the
+/// [`Arc`] explicitly lets callback adapters retain the current context without
+/// consulting thread-local state.
+pub type CommandCallback =
+    Box<dyn Fn(&Arc<Context>) -> Result<ClickValue, ClickError> + Send + Sync>;
 
 // =============================================================================
 // Command Struct
@@ -82,6 +254,10 @@ pub type CommandCallback = Box<dyn Fn(&Context) -> Result<(), ClickError> + Send
 ///     .build();
 /// ```
 pub struct Command {
+    /// Opaque definition identity used only to preserve shared-node identity
+    /// while assigning deterministic graph-local IDs.
+    pub(crate) definition_identity: [u8; 16],
+
     /// The name of the command.
     ///
     /// When registered on a [`Group`], this becomes the subcommand name.
@@ -170,6 +346,7 @@ impl std::fmt::Debug for Command {
 impl Default for Command {
     fn default() -> Self {
         Self {
+            definition_identity: *Uuid::new_v4().as_bytes(),
             name: None,
             callback: None,
             options: Vec::new(),
@@ -308,6 +485,7 @@ impl Command {
         }
 
         let mut ctx = builder.build();
+        ctx.record_render_target(self.definition_identity, self.get_usage(&ctx));
 
         // Parse arguments and populate context
         self.parse_args(&mut ctx, args)?;
@@ -357,10 +535,8 @@ impl Command {
                 if val == "true" {
                     // Help was requested - print help and exit
                     // Store in context for later use
-                    ctx.params_mut().insert(
-                        help.name().to_string(),
-                        Arc::new(true) as Arc<dyn std::any::Any + Send + Sync>,
-                    );
+                    ctx.params_mut()
+                        .insert(help.name().to_string(), ClickValue::Bool(true));
                     // In Click, help triggers an eager exit. We signal this with Exit.
                     // The caller (main) should catch this and print help.
                     return Err(ClickError::Exit { code: 0 });
@@ -375,10 +551,8 @@ impl Command {
                     if val == "true" || !val.is_empty() {
                         // Eager option was triggered - process and potentially exit
                         // For now, just mark it in context
-                        ctx.params_mut().insert(
-                            opt.name().to_string(),
-                            Arc::new(val.clone()) as Arc<dyn std::any::Any + Send + Sync>,
-                        );
+                        ctx.params_mut()
+                            .insert(opt.name().to_string(), ClickValue::String(val.clone()));
 
                         // Special-case version option: eager print + exit, before validation.
                         if opt
@@ -487,10 +661,8 @@ impl Command {
         }
 
         for name in candidates {
-            if let Ok(value) = std::env::var(&name) {
-                if !value.is_empty() {
-                    return Some(value);
-                }
+            if let Some(value) = ctx.environment().get(&name) {
+                return Some(value.to_string());
             }
         }
 
@@ -519,21 +691,31 @@ impl Command {
                 .with_help_options(ctx.help_option_names().to_vec())
         };
 
-        let convert_single =
-            |value: &str| -> Result<Arc<dyn std::any::Any + Send + Sync>, ClickError> {
-                opt.convert_any(value).map(Arc::from).map_err(|msg| {
-                    ClickError::bad_parameter_named(msg, opt.human_readable_name())
-                        .with_context(make_error_ctx())
-                })
-            };
+        let conversion_context = type_conversion_context(ctx)?;
 
-        let convert_multi =
-            |values: &[String]| -> Result<Arc<dyn std::any::Any + Send + Sync>, ClickError> {
-                opt.convert_multi(values).map(Arc::from).map_err(|msg| {
-                    ClickError::bad_parameter_named(msg, opt.human_readable_name())
-                        .with_context(make_error_ctx())
-                })
-            };
+        let convert_single = |value: &str| -> Result<ClickValue, ClickError> {
+            let converted = run_cancellable(
+                ctx,
+                CancellationStage::BeforeConverter,
+                CancellationStage::AfterConverter,
+                || opt.convert_value(value, conversion_context),
+            )?;
+            converted.map_err(|error| {
+                parameter_conversion_error(error, opt.human_readable_name(), make_error_ctx())
+            })
+        };
+
+        let convert_multi = |values: &[String]| -> Result<ClickValue, ClickError> {
+            let converted = run_cancellable(
+                ctx,
+                CancellationStage::BeforeConverter,
+                CancellationStage::AfterConverter,
+                || opt.convert_values(values, conversion_context),
+            )?;
+            converted.map_err(|error| {
+                parameter_conversion_error(error, opt.human_readable_name(), make_error_ctx())
+            })
+        };
 
         // Convert ParsedValue to a boxed value for storage
         let envvar_value = if matches!(parsed_value, Some(ParsedValue::Unset) | None) {
@@ -549,18 +731,22 @@ impl Command {
         };
 
         let mut source: Option<ParameterSource> = None;
-        let mut value: Option<Arc<dyn std::any::Any + Send + Sync>> = match parsed_value {
+        let mut value: Option<ClickValue> = match parsed_value {
             Some(ParsedValue::Count(n)) => {
                 source = Some(ParameterSource::CommandLine);
-                Some(Arc::new(*n))
+                Some(accept_parameter_value(ctx, ClickValue::I64(*n))?)
             }
             Some(ParsedValue::Flag(b)) => {
                 source = Some(ParameterSource::CommandLine);
-                Some(Arc::new(*b))
+                Some(accept_parameter_value(ctx, ClickValue::Bool(*b))?)
             }
             Some(ParsedValue::Single(s)) => {
                 source = Some(ParameterSource::CommandLine);
-                Some(convert_single(s)?)
+                if opt.is_bool_flag {
+                    Some(accept_parameter_value(ctx, ClickValue::Bool(s == "true"))?)
+                } else {
+                    Some(convert_single(s)?)
+                }
             }
             Some(ParsedValue::Multiple(v)) => {
                 let mut values = v.clone();
@@ -596,16 +782,30 @@ impl Command {
                 if let Some(envval) = envvar_value {
                     source = Some(ParameterSource::Environment);
                     if opt.count {
-                        let parsed = envval.parse::<usize>().map_err(|_| {
+                        let parsed = run_cancellable(
+                            ctx,
+                            CancellationStage::BeforeConverter,
+                            CancellationStage::AfterConverter,
+                            || envval.parse::<i64>(),
+                        )?
+                        .map_err(|_| {
                             ClickError::bad_parameter_named(
                                 format!("'{}' is not a valid integer.", envval),
                                 opt.human_readable_name(),
                             )
                             .with_context(make_error_ctx())
                         })?;
-                        Some(Arc::new(parsed))
+                        Some(ClickValue::I64(parsed))
                     } else if opt.nargs().is_multi() || opt.multiple() {
-                        let values = opt.type_converter().split_envvar_value(&envval);
+                        let values = run_cancellable(
+                            ctx,
+                            CancellationStage::BeforeConverter,
+                            CancellationStage::AfterConverter,
+                            || {
+                                opt.type_converter()
+                                    .split_envvar_value(&envval, conversion_context)
+                            },
+                        )?;
                         if values.is_empty() {
                             None
                         } else {
@@ -621,38 +821,108 @@ impl Command {
                     if ctx.resilient_parsing() || opt.is_flag || opt.count {
                         None
                     } else {
-                        let default_value = opt.default.clone();
-                        let prompted = termui::prompt(
-                            prompt_text,
-                            default_value,
-                            opt.hide_input,
-                            opt.confirmation_prompt,
-                            |input| match opt.convert_any(input) {
-                                Ok(any_val) => {
-                                    if let Ok(val) = any_val.downcast::<String>() {
-                                        Ok(*val)
-                                    } else {
-                                        Ok(input.to_string())
-                                    }
+                        let mut prompt_attempt = 0_u64;
+                        let converted = loop {
+                            prompt_attempt = prompt_attempt.saturating_add(1);
+                            if prompt_attempt > ctx.invocation_limits().prompt_attempts {
+                                return Err(ClickError::HostResponseLimitExceeded {
+                                    family: "Interactive",
+                                    operation: "Prompt",
+                                    actual: prompt_attempt,
+                                    maximum: ctx.invocation_limits().prompt_attempts,
+                                    message: format!(
+                                        "prompt attempt limit exceeded for {}",
+                                        opt.human_readable_name()
+                                    ),
+                                });
+                            }
+                            let rendered_prompt = opt.default.as_ref().map_or_else(
+                                || format!("{}: ", prompt_text),
+                                |default| format!("{} [{}]: ", prompt_text, default),
+                            );
+                            let PromptText {
+                                value: response,
+                                transaction,
+                            } = request_prompt_text(
+                                ctx,
+                                rendered_prompt,
+                                opt.hide_input,
+                                PromptKind::Value,
+                            )?;
+                            let prompted = if response.is_empty() {
+                                if let Some(default) = &opt.default {
+                                    default.clone()
+                                } else {
+                                    drop(transaction);
+                                    ctx.write_click_stderr("Error: This field is required.\n");
+                                    continue;
                                 }
-                                Err(msg) => Err(msg),
-                            },
-                        )?;
+                            } else {
+                                response
+                            };
 
+                            let raw_values = [prompted.clone()];
+                            let conversion = run_cancellable(
+                                ctx,
+                                CancellationStage::BeforeConverter,
+                                CancellationStage::AfterConverter,
+                                || {
+                                    if opt.nargs().is_multi() || opt.multiple() {
+                                        opt.convert_values(&raw_values, conversion_context)
+                                    } else {
+                                        opt.convert_value(&prompted, conversion_context)
+                                    }
+                                },
+                            )?;
+                            let value = match conversion {
+                                Ok(value) => value,
+                                Err(TypeConversionError::InvalidValue(message)) => {
+                                    drop(transaction);
+                                    if opt.hide_input {
+                                        ctx.write_click_stderr(
+                                            "Error: hidden prompt response was not valid for this option\n",
+                                        );
+                                    } else {
+                                        ctx.write_click_stderr(format!("Error: {}\n", message));
+                                    }
+                                    continue;
+                                }
+                                Err(TypeConversionError::Click(error)) => return Err(error),
+                            };
+
+                            if opt.confirmation_prompt {
+                                let PromptText {
+                                    value: confirmation,
+                                    transaction: confirmation_transaction,
+                                } = request_prompt_text(
+                                    ctx,
+                                    "Repeat for confirmation: ".to_string(),
+                                    opt.hide_input,
+                                    PromptKind::Confirmation,
+                                )?;
+                                if confirmation != prompted {
+                                    drop(confirmation_transaction);
+                                    drop(transaction);
+                                    ctx.write_click_stderr(
+                                        "Error: The two entered values do not match.\n",
+                                    );
+                                    continue;
+                                }
+                                confirmation_transaction.commit();
+                            }
+                            transaction.commit();
+                            break value;
+                        };
                         source = Some(ParameterSource::Prompt);
-                        if opt.nargs().is_multi() || opt.multiple() {
-                            Some(convert_multi(&vec![prompted])?)
-                        } else {
-                            Some(convert_single(&prompted)?)
-                        }
+                        Some(converted)
                     }
                 } else if opt.count {
                     source = Some(ParameterSource::Default);
-                    Some(Arc::new(0usize))
+                    Some(accept_parameter_value(ctx, ClickValue::I64(0))?)
                 } else if let Some(ref default) = opt.default {
                     source = Some(ParameterSource::Default);
                     if opt.nargs().is_multi() || opt.multiple() {
-                        Some(convert_multi(&vec![default.clone()])?)
+                        Some(convert_multi(std::slice::from_ref(default))?)
                     } else {
                         Some(convert_single(default)?)
                     }
@@ -675,7 +945,28 @@ impl Command {
 
         if let Some(ref callback) = opt.config.callback {
             if let Some(current) = value.take() {
-                value = Some(callback(ctx, opt, current)?);
+                let transaction = ctx.output().begin_transaction();
+                let callback_result = run_cancellable(
+                    ctx,
+                    CancellationStage::BeforeCallback,
+                    CancellationStage::AfterCallback,
+                    || callback(ctx, opt, current),
+                )?;
+                let transformed = match callback_result {
+                    Ok(value) => value,
+                    Err(error @ ClickError::Exit { .. }) => {
+                        transaction.commit();
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if transformed.is_unset() {
+                    return Err(ClickError::usage(
+                        "parameter callbacks must not return ClickValue::Unset",
+                    ));
+                }
+                transaction.commit();
+                value = Some(transformed);
             }
         }
 
@@ -715,24 +1006,34 @@ impl Command {
                 .with_help_options(ctx.help_option_names().to_vec())
         };
 
-        let convert_single =
-            |value: &str| -> Result<Arc<dyn std::any::Any + Send + Sync>, ClickError> {
-                arg.convert_any(value).map(Arc::from).map_err(|msg| {
-                    ClickError::bad_parameter_named(msg, arg.human_readable_name())
-                        .with_context(make_error_ctx())
-                })
-            };
+        let conversion_context = type_conversion_context(ctx)?;
 
-        let convert_multi =
-            |values: &[String]| -> Result<Arc<dyn std::any::Any + Send + Sync>, ClickError> {
-                arg.type_converter()
-                    .convert_multi(values)
-                    .map(Arc::from)
-                    .map_err(|msg| {
-                        ClickError::bad_parameter_named(msg, arg.human_readable_name())
-                            .with_context(make_error_ctx())
-                    })
-            };
+        let convert_single = |value: &str| -> Result<ClickValue, ClickError> {
+            let converted = run_cancellable(
+                ctx,
+                CancellationStage::BeforeConverter,
+                CancellationStage::AfterConverter,
+                || arg.convert_value(value, conversion_context),
+            )?;
+            converted.map_err(|error| {
+                parameter_conversion_error(error, arg.human_readable_name(), make_error_ctx())
+            })
+        };
+
+        let convert_multi = |values: &[String]| -> Result<ClickValue, ClickError> {
+            let converted = run_cancellable(
+                ctx,
+                CancellationStage::BeforeConverter,
+                CancellationStage::AfterConverter,
+                || {
+                    arg.type_converter()
+                        .convert_values(values, conversion_context)
+                },
+            )?;
+            converted.map_err(|error| {
+                parameter_conversion_error(error, arg.human_readable_name(), make_error_ctx())
+            })
+        };
 
         // Convert ParsedValue to a boxed value for storage
         let default_map_value = if matches!(parsed_value, Some(ParsedValue::Unset) | None) {
@@ -742,7 +1043,7 @@ impl Command {
         };
 
         let mut source: Option<ParameterSource> = None;
-        let mut value: Option<Arc<dyn std::any::Any + Send + Sync>> = match parsed_value {
+        let mut value: Option<ClickValue> = match parsed_value {
             Some(ParsedValue::Single(s)) => {
                 source = Some(ParameterSource::CommandLine);
                 Some(convert_single(s)?)
@@ -753,17 +1054,25 @@ impl Command {
             }
             Some(ParsedValue::Count(n)) => {
                 source = Some(ParameterSource::CommandLine);
-                Some(Arc::new(*n))
+                Some(accept_parameter_value(ctx, ClickValue::I64(*n))?)
             }
             Some(ParsedValue::Flag(b)) => {
                 source = Some(ParameterSource::CommandLine);
-                Some(Arc::new(*b))
+                Some(accept_parameter_value(ctx, ClickValue::Bool(*b))?)
             }
             Some(ParsedValue::FlagNeedsValue) | Some(ParsedValue::Unset) | None => {
                 if let Some(envval) = envvar_value {
                     source = Some(ParameterSource::Environment);
                     if arg.nargs().is_multi() || arg.multiple() {
-                        let values = arg.type_converter().split_envvar_value(&envval);
+                        let values = run_cancellable(
+                            ctx,
+                            CancellationStage::BeforeConverter,
+                            CancellationStage::AfterConverter,
+                            || {
+                                arg.type_converter()
+                                    .split_envvar_value(&envval, conversion_context)
+                            },
+                        )?;
                         if values.is_empty() {
                             None
                         } else {
@@ -780,9 +1089,9 @@ impl Command {
                         .map(|d| {
                             source = Some(ParameterSource::Default);
                             if arg.nargs().is_multi() || arg.multiple() {
-                                convert_multi(&vec![d.to_string()]).map_err(|e| e)
+                                convert_multi(&[d.to_string()])
                             } else {
-                                convert_single(d).map_err(|e| e)
+                                convert_single(d)
                             }
                         })
                         .transpose()?
@@ -803,7 +1112,28 @@ impl Command {
 
         if let Some(ref callback) = arg.config.callback {
             if let Some(current) = value.take() {
-                value = Some(callback(ctx, arg, current)?);
+                let transaction = ctx.output().begin_transaction();
+                let callback_result = run_cancellable(
+                    ctx,
+                    CancellationStage::BeforeCallback,
+                    CancellationStage::AfterCallback,
+                    || callback(ctx, arg, current),
+                )?;
+                let transformed = match callback_result {
+                    Ok(value) => value,
+                    Err(error @ ClickError::Exit { .. }) => {
+                        transaction.commit();
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if transformed.is_unset() {
+                    return Err(ClickError::usage(
+                        "parameter callbacks must not return ClickValue::Unset",
+                    ));
+                }
+                transaction.commit();
+                value = Some(transformed);
             }
         }
 
@@ -822,8 +1152,13 @@ impl Command {
 
     /// Invoke the command callback with the context.
     ///
-    /// Returns `Ok(())` if no callback is set.
-    pub fn invoke(&self, ctx: &Context) -> Result<(), ClickError> {
+    /// Returns `Ok(ClickValue::Null)` if no callback is set.
+    pub fn invoke(&self, ctx: &Arc<Context>) -> Result<ClickValue, ClickError> {
+        ctx.validate_execution_limits()?;
+        if self.callback.is_some() {
+            check_cancellation(ctx, CancellationStage::BeforeCallback)?;
+        }
+
         // Show deprecation warning
         if let Some(ref deprecated) = self.deprecated {
             let extra = if deprecated.is_empty() {
@@ -831,18 +1166,38 @@ impl Command {
             } else {
                 format!(" {}", deprecated)
             };
-            eprintln!(
-                "DeprecationWarning: The command '{}' is deprecated.{}",
+            ctx.write_click_stderr(format!(
+                "DeprecationWarning: The command '{}' is deprecated.{}\n",
                 self.name.as_deref().unwrap_or(""),
                 extra
-            );
+            ));
         }
 
         // Invoke callback
         if let Some(ref callback) = self.callback {
-            callback(ctx)
+            let transaction = ctx.output().begin_transaction();
+            let callback_result = catch_unwind(AssertUnwindSafe(|| callback(ctx)));
+            check_cancellation(ctx, CancellationStage::AfterCallback)?;
+            let callback_result = match callback_result {
+                Ok(result) => result,
+                Err(payload) => resume_unwind(payload),
+            };
+            match callback_result {
+                Ok(value) if value.is_unset() => Err(ClickError::usage(
+                    "command callbacks must not return ClickValue::Unset",
+                )),
+                Ok(value) => {
+                    transaction.commit();
+                    Ok(value)
+                }
+                Err(error @ ClickError::Exit { .. }) => {
+                    transaction.commit();
+                    Err(error)
+                }
+                Err(error) => Err(error),
+            }
         } else {
-            Ok(())
+            Ok(ClickValue::Null)
         }
     }
 
@@ -858,11 +1213,12 @@ impl Command {
     ///
     /// ```no_run
     /// use click::command::Command;
+    /// use click::value::ClickValue;
     ///
     /// let cmd = Command::new("hello")
     ///     .callback(|_ctx| {
     ///         println!("Hello, world!");
-    ///         Ok(())
+    ///         Ok(ClickValue::Null)
     ///     })
     ///     .build();
     ///
@@ -891,19 +1247,9 @@ impl Command {
                 // This is fine for single-threaded CLI usage.
                 let ctx = Arc::new(ctx);
 
-                // Push context onto thread-local stack
-                push_context(Arc::clone(&ctx));
-
-                // Invoke the command
+                let scope = enter_context(Arc::clone(&ctx));
                 let result = self.invoke(&ctx);
-
-                // Pop context
-                pop_context();
-
-                // Run close callbacks
-                ctx.close();
-
-                result
+                finish_context(scope, result).map(|_| ())
             }
             Err(ClickError::Exit { code: 0 }) => {
                 // Help (or other eager exits) was requested.
@@ -1124,6 +1470,67 @@ impl Command {
 // CommandBuilder
 // =============================================================================
 
+/// Owned configuration applied atomically to a [`CommandBuilder`].
+#[derive(Clone)]
+pub struct CommandConfig {
+    pub help: Option<String>,
+    pub epilog: Option<String>,
+    pub short_help: Option<String>,
+    pub options_metavar: String,
+    pub add_help_option: bool,
+    pub help_option: Option<ClickOption>,
+    pub no_args_is_help: bool,
+    pub hidden: bool,
+    pub deprecated: Option<String>,
+    pub allow_extra_args: bool,
+    pub allow_interspersed_args: bool,
+    pub ignore_unknown_options: bool,
+}
+
+impl Default for CommandConfig {
+    fn default() -> Self {
+        Self {
+            help: None,
+            epilog: None,
+            short_help: None,
+            options_metavar: "[OPTIONS]".to_string(),
+            add_help_option: true,
+            help_option: None,
+            no_args_is_help: false,
+            hidden: false,
+            deprecated: None,
+            allow_extra_args: false,
+            allow_interspersed_args: true,
+            ignore_unknown_options: false,
+        }
+    }
+}
+
+impl CommandConfig {
+    /// Validate the whole DTO before mutating a builder.
+    pub fn validate(&self) -> Result<(), ConfigurationError> {
+        for (field, value) in [
+            ("help", self.help.as_deref()),
+            ("epilog", self.epilog.as_deref()),
+            ("short_help", self.short_help.as_deref()),
+            ("options_metavar", Some(self.options_metavar.as_str())),
+            ("deprecated", self.deprecated.as_deref()),
+        ] {
+            if value.is_some_and(|value| value.contains('\0')) {
+                return Err(ConfigurationError::ContainsNul { field });
+            }
+        }
+        if !self.add_help_option && self.help_option.is_some() {
+            return Err(ConfigurationError::Conflict {
+                first: "add_help_option",
+                second: "help_option",
+                reason: "a custom help option requires help-option generation",
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Builder for creating [`Command`] instances.
 ///
 /// Use [`Command::new`] to create a builder, then chain methods to configure
@@ -1171,13 +1578,31 @@ impl CommandBuilder {
         }
     }
 
+    /// Validate and atomically replace every externally configurable command setting.
+    pub fn apply_config(mut self, config: CommandConfig) -> Result<Self, ConfigurationError> {
+        config.validate()?;
+        self.help = config.help;
+        self.epilog = config.epilog;
+        self.short_help = config.short_help;
+        self.options_metavar = config.options_metavar;
+        self.add_help_option = config.add_help_option;
+        self.help_option = config.help_option;
+        self.no_args_is_help = config.no_args_is_help;
+        self.hidden = config.hidden;
+        self.deprecated = config.deprecated;
+        self.allow_extra_args = config.allow_extra_args;
+        self.allow_interspersed_args = config.allow_interspersed_args;
+        self.ignore_unknown_options = config.ignore_unknown_options;
+        Ok(self)
+    }
+
     /// Set the callback function for this command.
     ///
-    /// The callback receives a reference to the [`Context`] and should return
-    /// `Ok(())` on success or a [`ClickError`] on failure.
+    /// The callback receives an explicit retained [`Arc<Context>`] and should
+    /// return `Ok(ClickValue)` on success or a [`ClickError`] on failure.
     pub fn callback<F>(mut self, f: F) -> Self
     where
-        F: Fn(&Context) -> Result<(), ClickError> + Send + Sync + 'static,
+        F: Fn(&Arc<Context>) -> Result<ClickValue, ClickError> + Send + Sync + 'static,
     {
         self.callback = Some(Box::new(f));
         self
@@ -1279,6 +1704,7 @@ impl CommandBuilder {
     /// Build the command.
     pub fn build(self) -> Command {
         Command {
+            definition_identity: *Uuid::new_v4().as_bytes(),
             name: Some(self.name),
             callback: self.callback,
             options: self.options,
@@ -1322,10 +1748,532 @@ fn make_help_option(names: &[String]) -> ClickOption {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::{InteractiveHost, InteractiveHostError, PromptDeliveryAudit};
+    use crate::invocation::{invoke_structured, InvocationOutcome, InvocationRequest};
+    use crate::output::{OutputOrigin, OutputRecorder};
     use crate::source::ParameterSource;
-    use crate::types::INT;
-    use std::collections::HashMap;
-    use std::sync::Arc;
+    use crate::types::{TypeConverter, INT};
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Arc, Mutex};
+
+    struct SequencedPromptHost {
+        responses: Mutex<VecDeque<String>>,
+        requests: Mutex<Vec<InteractiveRequest>>,
+    }
+
+    impl InteractiveHost for SequencedPromptHost {
+        fn request(
+            &self,
+            request: &InteractiveRequest,
+            _delivery_audit: Option<&PromptDeliveryAudit>,
+        ) -> Result<InteractiveResponse, InteractiveHostError> {
+            self.requests.lock().unwrap().push(request.clone());
+            let value = self.responses.lock().unwrap().pop_front().unwrap();
+            Ok(match request {
+                InteractiveRequest::ReadHidden { .. } => InteractiveResponse::Hidden(value),
+                InteractiveRequest::ReadLine { .. } => InteractiveResponse::Line(value),
+                _ => unreachable!("option prompts use only line or hidden reads"),
+            })
+        }
+    }
+
+    #[test]
+    fn typed_prompt_conversion_retries_with_fresh_protocol_ids() {
+        let host = Arc::new(SequencedPromptHost {
+            responses: Mutex::new(VecDeque::from(["bad".to_string(), "42".to_string()])),
+            requests: Mutex::new(Vec::new()),
+        });
+        let command = Command::new("number")
+            .option(
+                ClickOption::new(&["--value"])
+                    .type_(INT)
+                    .prompt("Value")
+                    .build(),
+            )
+            .callback(|context| Ok(context.get_param("value").cloned().unwrap()))
+            .build();
+
+        let result = invoke_structured(
+            &command,
+            InvocationRequest::new("number", Vec::new())
+                .host(crate::host::InvocationHost::none().with_interactive(host.clone())),
+        );
+        assert_eq!(
+            result.outcome(),
+            &InvocationOutcome::Completed(ClickValue::I64(42))
+        );
+        let requests = host.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].operation_id().get(), 1);
+        assert_eq!(requests[1].operation_id().get(), 2);
+        assert_ne!(
+            requests[0].prompt_delivery_token(),
+            requests[1].prompt_delivery_token()
+        );
+        assert_eq!(
+            requests[0].context_generation_id(),
+            requests[1].context_generation_id()
+        );
+        assert_eq!(result.events().len(), 2);
+        assert_eq!(result.events()[0].origin(), OutputOrigin::Click);
+        assert_eq!(result.events()[1].origin(), OutputOrigin::InteractiveEcho);
+    }
+
+    #[test]
+    fn prompt_retry_limit_is_enforced_per_parameter_before_redispatch() {
+        let host = Arc::new(SequencedPromptHost {
+            responses: Mutex::new(VecDeque::from(["bad".to_string(), "42".to_string()])),
+            requests: Mutex::new(Vec::new()),
+        });
+        let command = Command::new("number")
+            .option(
+                ClickOption::new(&["--value"])
+                    .type_(INT)
+                    .prompt("Value")
+                    .build(),
+            )
+            .build();
+        let limits = crate::host::InvocationLimits {
+            prompt_attempts: 1,
+            ..crate::host::InvocationLimits::default()
+        };
+
+        let result = invoke_structured(
+            &command,
+            InvocationRequest::new("number", Vec::new())
+                .limits(limits)
+                .host(crate::host::InvocationHost::none().with_interactive(host.clone())),
+        );
+        assert!(matches!(result.outcome(), InvocationOutcome::Error { .. }));
+        assert_eq!(host.requests.lock().unwrap().len(), 1);
+    }
+
+    struct PartiallyDeliveredFailingHost;
+
+    impl InteractiveHost for PartiallyDeliveredFailingHost {
+        fn request(
+            &self,
+            request: &InteractiveRequest,
+            delivery_audit: Option<&PromptDeliveryAudit>,
+        ) -> Result<InteractiveResponse, InteractiveHostError> {
+            delivery_audit
+                .unwrap()
+                .report_prefix(request.prompt_delivery_token().unwrap(), 3)
+                .unwrap();
+            Err(InteractiveHostError::Denied {
+                stable_code: 77,
+                message: "terminal policy denied input".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn audited_prompt_prefix_survives_host_failure_without_duplicate_bytes() {
+        let command = Command::new("secret")
+            .option(ClickOption::new(&["--token"]).prompt("Token").build())
+            .build();
+        let result = invoke_structured(
+            &command,
+            InvocationRequest::new("secret", Vec::new()).host(
+                crate::host::InvocationHost::none()
+                    .with_interactive(Arc::new(PartiallyDeliveredFailingHost)),
+            ),
+        );
+
+        let InvocationOutcome::Error { error } = result.outcome() else {
+            panic!("host denial must fail invocation")
+        };
+        assert_eq!(error.host().unwrap().stable_code(), Some(77));
+        assert_eq!(result.events().len(), 1);
+        assert_eq!(result.events()[0].bytes(), b"Token: ");
+        assert_eq!(result.events()[0].delivered_prefix_bytes(), 3);
+    }
+
+    #[derive(Debug)]
+    struct HostFailingType;
+
+    impl TypeConverter for HostFailingType {
+        type Value = String;
+
+        fn name(&self) -> &str {
+            "HOSTED"
+        }
+
+        fn convert(&self, _value: &str) -> Result<Self::Value, String> {
+            unreachable!("command parsing must use contextual conversion")
+        }
+
+        fn convert_with_context(
+            &self,
+            _value: &str,
+            _context: TypeConversionContext<'_>,
+        ) -> Result<Self::Value, TypeConversionError> {
+            Err(ClickError::HostDenied {
+                family: "Filesystem",
+                operation: "stat",
+                stable_code: 91,
+                message: "sandbox policy".to_string(),
+            }
+            .into())
+        }
+    }
+
+    #[test]
+    fn contextual_converter_host_failure_is_not_rewritten_as_bad_parameter() {
+        let command = Command::new("hosted")
+            .option(
+                ClickOption::new(&["--path"])
+                    .custom_type(HostFailingType)
+                    .build(),
+            )
+            .build();
+        let error = command
+            .make_context("hosted", vec!["--path".into(), "item".into()], None)
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            ClickError::HostDenied {
+                family: "Filesystem",
+                operation: "stat",
+                stable_code: 91,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn root_help_and_parse_error_retain_exact_render_target_usage() {
+        let command = Command::new("root")
+            .option(ClickOption::new(&["--name"]).build())
+            .build();
+
+        let help = invoke_structured(
+            &command,
+            InvocationRequest::new("root", vec!["--help".into()]),
+        );
+        assert!(matches!(
+            help.outcome(),
+            InvocationOutcome::HelpRequested { .. }
+        ));
+        assert_eq!(help.render_usage(), Some("Usage: root [OPTIONS]"));
+        assert!(help.render_target_command_id().is_some());
+
+        let error = invoke_structured(
+            &command,
+            InvocationRequest::new("root", vec!["--unknown".into()]),
+        );
+        assert!(matches!(error.outcome(), InvocationOutcome::Error { .. }));
+        assert_eq!(error.render_usage(), Some("Usage: root [OPTIONS]"));
+        assert!(error.render_target_command_id().is_some());
+    }
+
+    #[derive(Debug)]
+    struct CancellingType(crate::host::InvocationCancellation);
+
+    impl TypeConverter for CancellingType {
+        type Value = String;
+
+        fn name(&self) -> &str {
+            "CANCELLING"
+        }
+
+        fn convert(&self, value: &str) -> Result<Self::Value, String> {
+            Ok(value.to_string())
+        }
+
+        fn convert_with_context(
+            &self,
+            value: &str,
+            _context: TypeConversionContext<'_>,
+        ) -> Result<Self::Value, TypeConversionError> {
+            self.0.cancel();
+            Ok(value.to_string())
+        }
+    }
+
+    #[derive(Debug)]
+    struct CancellingErrorType(crate::host::InvocationCancellation);
+
+    impl TypeConverter for CancellingErrorType {
+        type Value = String;
+
+        fn name(&self) -> &str {
+            "CANCELLING_ERROR"
+        }
+
+        fn convert(&self, _value: &str) -> Result<Self::Value, String> {
+            Err("conversion failed".to_string())
+        }
+
+        fn convert_with_context(
+            &self,
+            _value: &str,
+            _context: TypeConversionContext<'_>,
+        ) -> Result<Self::Value, TypeConversionError> {
+            self.0.cancel();
+            Err(TypeConversionError::InvalidValue(
+                "conversion failed".to_string(),
+            ))
+        }
+    }
+
+    #[derive(Debug)]
+    struct CancellingPanickingType(crate::host::InvocationCancellation);
+
+    impl TypeConverter for CancellingPanickingType {
+        type Value = String;
+
+        fn name(&self) -> &str {
+            "CANCELLING_PANIC"
+        }
+
+        fn convert(&self, _value: &str) -> Result<Self::Value, String> {
+            panic!("converter panic")
+        }
+
+        fn convert_with_context(
+            &self,
+            _value: &str,
+            _context: TypeConversionContext<'_>,
+        ) -> Result<Self::Value, TypeConversionError> {
+            self.0.cancel();
+            panic!("converter panic after cancellation")
+        }
+    }
+
+    #[test]
+    fn cancellation_after_converter_wins_before_value_commit() {
+        let cancellation = crate::host::InvocationCancellation::default();
+        let command = Command::new("cancel")
+            .option(
+                ClickOption::new(&["--value"])
+                    .custom_type(CancellingType(cancellation.clone()))
+                    .build(),
+            )
+            .build();
+        let result = invoke_structured(
+            &command,
+            InvocationRequest::new("cancel", vec!["--value".into(), "x".into()])
+                .cancellation(cancellation),
+        );
+
+        let InvocationOutcome::Error { error } = result.outcome() else {
+            panic!("converter cancellation must fail invocation")
+        };
+        assert_eq!(
+            error.cancellation_stage(),
+            Some(CancellationStage::AfterConverter)
+        );
+    }
+
+    #[test]
+    fn cancellation_after_converter_wins_over_error_and_panic() {
+        for panic_after_cancel in [false, true] {
+            let cancellation = crate::host::InvocationCancellation::default();
+            let option = if panic_after_cancel {
+                ClickOption::new(&["--value"])
+                    .custom_type(CancellingPanickingType(cancellation.clone()))
+                    .build()
+            } else {
+                ClickOption::new(&["--value"])
+                    .custom_type(CancellingErrorType(cancellation.clone()))
+                    .build()
+            };
+            let command = Command::new("cancel").option(option).build();
+            let result = invoke_structured(
+                &command,
+                InvocationRequest::new("cancel", vec!["--value".into(), "x".into()])
+                    .cancellation(cancellation),
+            );
+            let InvocationOutcome::Error { error } = result.outcome() else {
+                panic!("converter cancellation must win")
+            };
+            assert_eq!(
+                error.cancellation_stage(),
+                Some(CancellationStage::AfterConverter)
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_context_stops_before_converter() {
+        let cancellation = crate::host::InvocationCancellation::default();
+        cancellation.cancel();
+        let limits = crate::host::InvocationLimits::default();
+        let host =
+            crate::host::InvocationHost::none().begin_invocation(limits, cancellation.clone());
+        let mut context = ContextBuilder::new()
+            .invocation_inputs(
+                crate::host::ClickEnvironment::empty(),
+                crate::host::LogicalCwd::default(),
+                crate::host::PathFlavor::Posix,
+                host,
+                crate::host::TerminalProfile::default(),
+                OutputRecorder::new(),
+            )
+            .invocation_limits(limits)
+            .build();
+        let command = Command::new("cancel")
+            .option(ClickOption::new(&["--value"]).build())
+            .build();
+        let error = command
+            .parse_args(&mut context, vec!["--value".into(), "x".into()])
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            ClickError::Cancelled {
+                stage: CancellationStage::BeforeConverter
+            }
+        ));
+    }
+
+    #[test]
+    fn cancellation_after_parameter_callback_wins_before_commit() {
+        let cancellation = crate::host::InvocationCancellation::default();
+        let callback_cancellation = cancellation.clone();
+        let command = Command::new("cancel")
+            .option(
+                ClickOption::new(&["--value"])
+                    .callback(move |_context, _parameter, value| {
+                        callback_cancellation.cancel();
+                        Ok(value)
+                    })
+                    .build(),
+            )
+            .callback(|_| panic!("command callback must not run after cancellation"))
+            .build();
+        let result = invoke_structured(
+            &command,
+            InvocationRequest::new("cancel", vec!["--value".into(), "x".into()])
+                .cancellation(cancellation),
+        );
+
+        let InvocationOutcome::Error { error } = result.outcome() else {
+            panic!("cancellation must stop command callback")
+        };
+        assert_eq!(
+            error.cancellation_stage(),
+            Some(CancellationStage::AfterCallback)
+        );
+    }
+
+    #[test]
+    fn cancellation_after_argument_callback_rolls_back_callback_output() {
+        let cancellation = crate::host::InvocationCancellation::default();
+        let callback_cancellation = cancellation.clone();
+        let command = Command::new("cancel")
+            .argument(
+                Argument::new("value")
+                    .callback(move |context, _parameter, _value| {
+                        context.write_stdout("rolled back argument output");
+                        callback_cancellation.cancel();
+                        Err(ClickError::bad_parameter("callback failure"))
+                    })
+                    .build(),
+            )
+            .build();
+        let result = invoke_structured(
+            &command,
+            InvocationRequest::new("cancel", vec!["x".into()]).cancellation(cancellation),
+        );
+
+        let InvocationOutcome::Error { error } = result.outcome() else {
+            panic!("argument callback cancellation must fail invocation")
+        };
+        assert_eq!(
+            error.cancellation_stage(),
+            Some(CancellationStage::AfterCallback)
+        );
+        assert!(result.events().is_empty());
+    }
+
+    #[test]
+    fn cancelled_context_stops_before_command_callback() {
+        let cancellation = crate::host::InvocationCancellation::default();
+        cancellation.cancel();
+        let limits = crate::host::InvocationLimits::default();
+        let host =
+            crate::host::InvocationHost::none().begin_invocation(limits, cancellation.clone());
+        let context = Arc::new(
+            ContextBuilder::new()
+                .invocation_inputs(
+                    crate::host::ClickEnvironment::empty(),
+                    crate::host::LogicalCwd::default(),
+                    crate::host::PathFlavor::Posix,
+                    host,
+                    crate::host::TerminalProfile::default(),
+                    OutputRecorder::new(),
+                )
+                .invocation_limits(limits)
+                .build(),
+        );
+        let command = Command::new("cancel")
+            .deprecated("replacement available")
+            .callback(|_| panic!("cancelled command callback must not run"))
+            .build();
+
+        assert!(matches!(
+            command.invoke(&context),
+            Err(ClickError::Cancelled {
+                stage: CancellationStage::BeforeCallback
+            })
+        ));
+        assert!(context.output().events().is_empty());
+    }
+
+    #[test]
+    fn cancellation_after_command_callback_rolls_back_output() {
+        let cancellation = crate::host::InvocationCancellation::default();
+        let callback_cancellation = cancellation.clone();
+        let command = Command::new("cancel")
+            .callback(move |context| {
+                context.write_stdout("rolled back");
+                callback_cancellation.cancel();
+                Ok(ClickValue::Null)
+            })
+            .build();
+        let result = invoke_structured(
+            &command,
+            InvocationRequest::new("cancel", Vec::new()).cancellation(cancellation),
+        );
+
+        let InvocationOutcome::Error { error } = result.outcome() else {
+            panic!("callback cancellation must fail invocation")
+        };
+        assert_eq!(
+            error.cancellation_stage(),
+            Some(CancellationStage::AfterCallback)
+        );
+        assert!(result.events().is_empty());
+    }
+
+    #[test]
+    fn cancellation_after_panicking_command_callback_wins_and_rolls_back() {
+        let cancellation = crate::host::InvocationCancellation::default();
+        let callback_cancellation = cancellation.clone();
+        let command = Command::new("cancel")
+            .callback(move |context| {
+                context.write_stdout("rolled back panic output");
+                callback_cancellation.cancel();
+                panic!("callback panic after cancellation")
+            })
+            .build();
+        let result = invoke_structured(
+            &command,
+            InvocationRequest::new("cancel", Vec::new()).cancellation(cancellation),
+        );
+
+        let InvocationOutcome::Error { error } = result.outcome() else {
+            panic!("callback cancellation must win over panic")
+        };
+        assert_eq!(
+            error.cancellation_stage(),
+            Some(CancellationStage::AfterCallback)
+        );
+        assert!(result.events().is_empty());
+    }
 
     #[test]
     fn test_command_creation_defaults() {
@@ -1388,17 +2336,86 @@ mod tests {
         let cmd = Command::new("test")
             .callback(move |_ctx| {
                 called_clone.store(true, Ordering::SeqCst);
-                Ok(())
+                Ok(ClickValue::Null)
             })
             .build();
 
         assert!(cmd.callback.is_some());
 
         // Create a minimal context and invoke
-        let ctx = ContextBuilder::new().info_name("test").build();
+        let ctx = Arc::new(ContextBuilder::new().info_name("test").build());
         let result = cmd.invoke(&ctx);
         assert!(result.is_ok());
         assert!(called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn command_callback_receives_the_explicit_context_arc_without_tls_lookup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let observed_address = Arc::new(AtomicUsize::new(0));
+        let observed_from_callback = Arc::clone(&observed_address);
+        let cmd = Command::new("test")
+            .callback(move |ctx| {
+                let retained = Arc::clone(ctx);
+                observed_from_callback.store(Arc::as_ptr(&retained) as usize, Ordering::SeqCst);
+                Ok(ClickValue::Null)
+            })
+            .build();
+        let ctx = Arc::new(ContextBuilder::new().info_name("test").build());
+
+        cmd.invoke(&ctx).unwrap();
+
+        assert_eq!(
+            observed_address.load(Ordering::SeqCst),
+            Arc::as_ptr(&ctx) as usize
+        );
+        assert!(crate::context::get_current_context().is_none());
+    }
+
+    #[test]
+    fn command_callback_commits_output_on_explicit_exit_and_rolls_back_on_error() {
+        let exit_command = Command::new("exit")
+            .callback(|ctx| {
+                ctx.write_stdout("committed");
+                Err(ClickError::Exit { code: 7 })
+            })
+            .build();
+        let exit_ctx = Arc::new(ContextBuilder::new().info_name("exit").build());
+
+        assert!(matches!(
+            exit_command.invoke(&exit_ctx),
+            Err(ClickError::Exit { code: 7 })
+        ));
+        assert_eq!(exit_ctx.output().combined_bytes(), b"committed");
+
+        let error_command = Command::new("error")
+            .callback(|ctx| {
+                ctx.write_stdout("rolled-back");
+                Err(ClickError::usage("failure"))
+            })
+            .build();
+        let error_ctx = Arc::new(ContextBuilder::new().info_name("error").build());
+
+        assert!(matches!(
+            error_command.invoke(&error_ctx),
+            Err(ClickError::UsageError { .. })
+        ));
+        assert!(error_ctx.output().events().is_empty());
+
+        let unset_command = Command::new("unset")
+            .callback(|ctx| {
+                ctx.write_stdout("rolled-back-unset");
+                Ok(ClickValue::Unset)
+            })
+            .build();
+        let unset_ctx = Arc::new(ContextBuilder::new().info_name("unset").build());
+
+        assert!(matches!(
+            unset_command.invoke(&unset_ctx),
+            Err(ClickError::UsageError { .. })
+        ));
+        assert!(unset_ctx.output().events().is_empty());
     }
 
     #[test]
@@ -1467,8 +2484,8 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let name = ctx.get_param::<String>("name");
-        assert_eq!(name, Some(&"Alice".to_string()));
+        let name = ctx.get_param("name");
+        assert_eq!(name, Some(&ClickValue::String("Alice".to_string())));
     }
 
     #[test]
@@ -1481,8 +2498,8 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let file = ctx.get_param::<String>("file");
-        assert_eq!(file, Some(&"test.txt".to_string()));
+        let file = ctx.get_param("file");
+        assert_eq!(file, Some(&ClickValue::String("test.txt".to_string())));
     }
 
     #[test]
@@ -1603,10 +2620,10 @@ mod tests {
     fn test_invoke_with_deprecation() {
         let cmd = Command::new("old")
             .deprecated("Use 'new' instead")
-            .callback(|_| Ok(()))
+            .callback(|_| Ok(ClickValue::Null))
             .build();
 
-        let ctx = ContextBuilder::new().info_name("old").build();
+        let ctx = Arc::new(ContextBuilder::new().info_name("old").build());
         // This will print a deprecation warning to stderr
         let result = cmd.invoke(&ctx);
         assert!(result.is_ok());
@@ -1622,8 +2639,8 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let verbose = ctx.get_param::<String>("verbose");
-        assert_eq!(verbose, Some(&"true".to_string()));
+        let verbose = ctx.get_param("verbose");
+        assert_eq!(verbose, Some(&ClickValue::String("true".to_string())));
     }
 
     #[test]
@@ -1640,22 +2657,22 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let verbose = ctx.get_param::<usize>("verbose");
-        assert_eq!(verbose, Some(&3));
+        let verbose = ctx.get_param("verbose");
+        assert_eq!(verbose, Some(&ClickValue::I64(3)));
     }
 
     #[test]
     fn test_option_type_conversion() {
         let cmd = Command::new("test")
-            .option(ClickOption::new(&["--count"]).type_any(INT).build())
+            .option(ClickOption::new(&["--count"]).type_(INT).build())
             .build();
 
         let ctx = cmd.make_context("test", vec!["--count".to_string(), "42".to_string()], None);
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let count = ctx.get_param::<i64>("count");
-        assert_eq!(count, Some(&42));
+        let count = ctx.get_param("count");
+        assert_eq!(count, Some(&ClickValue::I64(42)));
     }
 
     #[test]
@@ -1663,13 +2680,12 @@ mod tests {
         let cmd = Command::new("test")
             .option(
                 ClickOption::new(&["--count"])
-                    .type_any(INT)
+                    .type_(INT)
                     .callback(|_ctx, _param, value| {
-                        let count = *value
-                            .as_ref()
-                            .downcast_ref::<i64>()
+                        let count = value
+                            .as_i64()
                             .ok_or_else(|| ClickError::bad_parameter("bad callback value"))?;
-                        Ok(Arc::new(count + 1))
+                        Ok(ClickValue::I64(count + 1))
                     })
                     .build(),
             )
@@ -1679,8 +2695,74 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let count = ctx.get_param::<i64>("count");
-        assert_eq!(count, Some(&3));
+        let count = ctx.get_param("count");
+        assert_eq!(count, Some(&ClickValue::I64(3)));
+    }
+
+    #[test]
+    fn option_callback_commits_output_on_explicit_exit_and_rolls_back_on_error() {
+        let exit_command = Command::new("test")
+            .option(
+                ClickOption::new(&["--value"])
+                    .callback(|ctx, _param, _value| {
+                        ctx.write_stdout("committed-option");
+                        Err(ClickError::Exit { code: 8 })
+                    })
+                    .build(),
+            )
+            .build();
+        let mut exit_ctx = ContextBuilder::new().info_name("test").build();
+
+        assert!(matches!(
+            exit_command.parse_args(
+                &mut exit_ctx,
+                vec!["--value".to_string(), "present".to_string()],
+            ),
+            Err(ClickError::Exit { code: 8 })
+        ));
+        assert_eq!(exit_ctx.output().combined_bytes(), b"committed-option");
+
+        let error_command = Command::new("test")
+            .option(
+                ClickOption::new(&["--value"])
+                    .callback(|ctx, _param, _value| {
+                        ctx.write_stdout("rolled-back-option");
+                        Err(ClickError::usage("failure"))
+                    })
+                    .build(),
+            )
+            .build();
+        let mut error_ctx = ContextBuilder::new().info_name("test").build();
+
+        assert!(matches!(
+            error_command.parse_args(
+                &mut error_ctx,
+                vec!["--value".to_string(), "present".to_string()],
+            ),
+            Err(ClickError::UsageError { .. })
+        ));
+        assert!(error_ctx.output().events().is_empty());
+
+        let unset_command = Command::new("test")
+            .option(
+                ClickOption::new(&["--value"])
+                    .callback(|ctx, _param, _value| {
+                        ctx.write_stdout("rolled-back-unset-option");
+                        Ok(ClickValue::Unset)
+                    })
+                    .build(),
+            )
+            .build();
+        let mut unset_ctx = ContextBuilder::new().info_name("test").build();
+
+        assert!(matches!(
+            unset_command.parse_args(
+                &mut unset_ctx,
+                vec!["--value".to_string(), "present".to_string()],
+            ),
+            Err(ClickError::UsageError { .. })
+        ));
+        assert!(unset_ctx.output().events().is_empty());
     }
 
     #[test]
@@ -1694,8 +2776,8 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let name = ctx.get_param::<String>("name");
-        assert_eq!(name, Some(&"World".to_string()));
+        let name = ctx.get_param("name");
+        assert_eq!(name, Some(&ClickValue::String("World".to_string())));
         assert_eq!(
             ctx.get_parameter_source("name"),
             Some(ParameterSource::Default)
@@ -1708,8 +2790,8 @@ mod tests {
             .option(ClickOption::new(&["--name"]).build())
             .build();
 
-        let mut defaults: HashMap<String, Arc<dyn std::any::Any + Send + Sync>> = HashMap::new();
-        defaults.insert("name".to_string(), Arc::new("Bob".to_string()));
+        let mut defaults = HashMap::new();
+        defaults.insert("name".to_string(), ClickValue::String("Bob".to_string()));
 
         let mut ctx = ContextBuilder::new()
             .info_name("greet")
@@ -1719,8 +2801,8 @@ mod tests {
         let result = cmd.parse_args(&mut ctx, vec![]);
         assert!(result.is_ok());
 
-        let name = ctx.get_param::<String>("name");
-        assert_eq!(name, Some(&"Bob".to_string()));
+        let name = ctx.get_param("name");
+        assert_eq!(name, Some(&ClickValue::String("Bob".to_string())));
         assert_eq!(
             ctx.get_parameter_source("name"),
             Some(ParameterSource::DefaultMap)
@@ -1729,25 +2811,54 @@ mod tests {
 
     #[test]
     fn test_option_envvar_value() {
-        std::env::set_var("CLICK_TEST_COUNT", "9");
         let cmd = Command::new("test")
             .option(
                 ClickOption::new(&["--count"])
                     .envvar("CLICK_TEST_COUNT")
-                    .type_any(INT)
+                    .type_(INT)
                     .build(),
             )
             .build();
 
-        let ctx = cmd.make_context("test", vec![], None);
-        std::env::remove_var("CLICK_TEST_COUNT");
+        let environment =
+            crate::host::ClickEnvironment::from_pairs([("CLICK_TEST_COUNT", "9")]).unwrap();
+        let parent = Arc::new(ContextBuilder::new().environment(environment).build());
+
+        let ctx = cmd.make_context("test", vec![], Some(parent));
 
         assert!(ctx.is_ok());
         let ctx = ctx.unwrap();
-        let count = ctx.get_param::<i64>("count");
-        assert_eq!(count, Some(&9));
+        let count = ctx.get_param("count");
+        assert_eq!(count, Some(&ClickValue::I64(9)));
         assert_eq!(
             ctx.get_parameter_source("count"),
+            Some(ParameterSource::Environment)
+        );
+    }
+
+    #[test]
+    fn explicit_empty_environment_value_does_not_fall_through_to_default() {
+        let command = Command::new("test")
+            .option(
+                ClickOption::new(&["--name"])
+                    .envvar("CLICK_TEST_NAME")
+                    .default("fallback")
+                    .build(),
+            )
+            .build();
+        let environment =
+            crate::host::ClickEnvironment::from_pairs([("CLICK_TEST_NAME", "")]).unwrap();
+        let parent = Arc::new(ContextBuilder::new().environment(environment).build());
+
+        let context = command
+            .make_context("test", Vec::new(), Some(parent))
+            .unwrap();
+        assert_eq!(
+            context.get_param("name"),
+            Some(&ClickValue::String(String::new()))
+        );
+        assert_eq!(
+            context.get_parameter_source("name"),
             Some(ParameterSource::Environment)
         );
     }
@@ -1762,8 +2873,8 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let count = ctx.get_param::<i64>("count");
-        assert_eq!(count, Some(&7));
+        let count = ctx.get_param("count");
+        assert_eq!(count, Some(&ClickValue::I64(7)));
         assert_eq!(
             ctx.get_parameter_source("count"),
             Some(ParameterSource::CommandLine)
@@ -1777,11 +2888,10 @@ mod tests {
                 Argument::new("count")
                     .type_(INT)
                     .callback(|_ctx, _param, value| {
-                        let count = *value
-                            .as_ref()
-                            .downcast_ref::<i64>()
+                        let count = value
+                            .as_i64()
                             .ok_or_else(|| ClickError::bad_parameter("bad callback value"))?;
-                        Ok(Arc::new(count * 2))
+                        Ok(ClickValue::I64(count * 2))
                     })
                     .build(),
             )
@@ -1791,8 +2901,65 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let count = ctx.get_param::<i64>("count");
-        assert_eq!(count, Some(&6));
+        let count = ctx.get_param("count");
+        assert_eq!(count, Some(&ClickValue::I64(6)));
+    }
+
+    #[test]
+    fn argument_callback_commits_output_on_explicit_exit_and_rolls_back_on_error() {
+        let exit_command = Command::new("test")
+            .argument(
+                Argument::new("value")
+                    .callback(|ctx, _param, _value| {
+                        ctx.write_stderr("committed-argument");
+                        Err(ClickError::Exit { code: 9 })
+                    })
+                    .build(),
+            )
+            .build();
+        let mut exit_ctx = ContextBuilder::new().info_name("test").build();
+
+        assert!(matches!(
+            exit_command.parse_args(&mut exit_ctx, vec!["present".to_string()]),
+            Err(ClickError::Exit { code: 9 })
+        ));
+        assert_eq!(exit_ctx.output().combined_bytes(), b"committed-argument");
+
+        let error_command = Command::new("test")
+            .argument(
+                Argument::new("value")
+                    .callback(|ctx, _param, _value| {
+                        ctx.write_stderr("rolled-back-argument");
+                        Err(ClickError::usage("failure"))
+                    })
+                    .build(),
+            )
+            .build();
+        let mut error_ctx = ContextBuilder::new().info_name("test").build();
+
+        assert!(matches!(
+            error_command.parse_args(&mut error_ctx, vec!["present".to_string()]),
+            Err(ClickError::UsageError { .. })
+        ));
+        assert!(error_ctx.output().events().is_empty());
+
+        let unset_command = Command::new("test")
+            .argument(
+                Argument::new("value")
+                    .callback(|ctx, _param, _value| {
+                        ctx.write_stderr("rolled-back-unset-argument");
+                        Ok(ClickValue::Unset)
+                    })
+                    .build(),
+            )
+            .build();
+        let mut unset_ctx = ContextBuilder::new().info_name("test").build();
+
+        assert!(matches!(
+            unset_command.parse_args(&mut unset_ctx, vec!["present".to_string()]),
+            Err(ClickError::UsageError { .. })
+        ));
+        assert!(unset_ctx.output().events().is_empty());
     }
 
     #[test]
@@ -1816,8 +2983,8 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let name = ctx.get_param::<String>("name");
-        assert_eq!(name, Some(&"World".to_string()));
+        let name = ctx.get_param("name");
+        assert_eq!(name, Some(&ClickValue::String("World".to_string())));
     }
 
     #[test]
@@ -1826,8 +2993,8 @@ mod tests {
             .argument(Argument::new("name").build())
             .build();
 
-        let mut defaults: HashMap<String, Arc<dyn std::any::Any + Send + Sync>> = HashMap::new();
-        defaults.insert("name".to_string(), Arc::new("Alice".to_string()));
+        let mut defaults = HashMap::new();
+        defaults.insert("name".to_string(), ClickValue::String("Alice".to_string()));
 
         let mut ctx = ContextBuilder::new()
             .info_name("greet")
@@ -1837,28 +3004,30 @@ mod tests {
         let result = cmd.parse_args(&mut ctx, vec![]);
         assert!(result.is_ok());
 
-        let name = ctx.get_param::<String>("name");
-        assert_eq!(name, Some(&"Alice".to_string()));
+        let name = ctx.get_param("name");
+        assert_eq!(name, Some(&ClickValue::String("Alice".to_string())));
     }
 
     #[test]
     fn test_argument_auto_envvar_prefix() {
-        std::env::set_var("MYAPP_NAME", "Alice");
         let cmd = Command::new("greet")
             .argument(Argument::new("name").build())
             .build();
 
+        let environment =
+            crate::host::ClickEnvironment::from_pairs([("MYAPP_NAME", "Alice")]).unwrap();
+
         let mut ctx = ContextBuilder::new()
             .info_name("greet")
             .auto_envvar_prefix("MYAPP")
+            .environment(environment)
             .build();
 
         let result = cmd.parse_args(&mut ctx, vec![]);
-        std::env::remove_var("MYAPP_NAME");
 
         assert!(result.is_ok());
-        let name = ctx.get_param::<String>("name");
-        assert_eq!(name, Some(&"Alice".to_string()));
+        let name = ctx.get_param("name");
+        assert_eq!(name, Some(&ClickValue::String("Alice".to_string())));
     }
 
     // -------------------------------------------------------------------------
@@ -1883,8 +3052,8 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let file = ctx.get_param::<String>("file");
-        assert_eq!(file, Some(&"input.txt".to_string()));
+        let file = ctx.get_param("file");
+        assert_eq!(file, Some(&ClickValue::String("input.txt".to_string())));
     }
 
     #[test]
@@ -1905,8 +3074,8 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let file = ctx.get_param::<String>("file");
-        assert_eq!(file, Some(&"default.txt".to_string()));
+        let file = ctx.get_param("file");
+        assert_eq!(file, Some(&ClickValue::String("default.txt".to_string())));
     }
 
     #[test]
@@ -1928,10 +3097,10 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let src = ctx.get_param::<String>("src");
-        let dst = ctx.get_param::<String>("dst");
-        assert_eq!(src, Some(&"source.txt".to_string()));
-        assert_eq!(dst, Some(&".".to_string()));
+        let src = ctx.get_param("src");
+        let dst = ctx.get_param("dst");
+        assert_eq!(src, Some(&ClickValue::String("source.txt".to_string())));
+        assert_eq!(dst, Some(&ClickValue::String(".".to_string())));
     }
 
     #[test]
@@ -1957,10 +3126,10 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let src = ctx.get_param::<String>("src");
-        let dst = ctx.get_param::<String>("dst");
-        assert_eq!(src, Some(&"source.txt".to_string()));
-        assert_eq!(dst, Some(&"dest.txt".to_string()));
+        let src = ctx.get_param("src");
+        let dst = ctx.get_param("dst");
+        assert_eq!(src, Some(&ClickValue::String("source.txt".to_string())));
+        assert_eq!(dst, Some(&ClickValue::String("dest.txt".to_string())));
     }
 
     // -------------------------------------------------------------------------
@@ -2007,9 +3176,9 @@ mod tests {
         assert!(ctx.is_ok());
 
         let ctx = ctx.unwrap();
-        let opt = ctx.get_param::<String>("opt");
+        let opt = ctx.get_param("opt");
         // Should use the flag_value since --opt was used without an argument
-        assert_eq!(opt, Some(&"flagval".to_string()));
+        assert_eq!(opt, Some(&ClickValue::String("flagval".to_string())));
     }
 
     #[test]
@@ -2032,24 +3201,24 @@ mod tests {
 
         let ctx_default = cmd.make_context("mine", vec![], None).unwrap();
         assert_eq!(
-            ctx_default.get_param::<String>("ty"),
-            Some(&"moored".to_string())
+            ctx_default.get_param("ty"),
+            Some(&ClickValue::String("moored".to_string()))
         );
 
         let ctx_drifting = cmd
             .make_context("mine", vec!["--drifting".to_string()], None)
             .unwrap();
         assert_eq!(
-            ctx_drifting.get_param::<String>("ty"),
-            Some(&"drifting".to_string())
+            ctx_drifting.get_param("ty"),
+            Some(&ClickValue::String("drifting".to_string()))
         );
 
         let ctx_moored = cmd
             .make_context("mine", vec!["--moored".to_string()], None)
             .unwrap();
         assert_eq!(
-            ctx_moored.get_param::<String>("ty"),
-            Some(&"moored".to_string())
+            ctx_moored.get_param("ty"),
+            Some(&ClickValue::String("moored".to_string()))
         );
     }
 
@@ -2078,7 +3247,10 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(ctx.get_param::<String>("ty"), Some(&"drifting".to_string()));
+        assert_eq!(
+            ctx.get_param("ty"),
+            Some(&ClickValue::String("drifting".to_string()))
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -2115,5 +3287,69 @@ mod tests {
         // With --help, should exit cleanly (Exit code 0)
         let ctx = cmd.make_context("test", vec!["--help".to_string()], None);
         assert!(matches!(ctx, Err(ClickError::Exit { code: 0 })));
+    }
+
+    #[test]
+    fn command_config_applies_every_setting_atomically() {
+        let custom_help = ClickOption::new(&["-?", "--assist"])
+            .help("custom help")
+            .build();
+        let config = CommandConfig {
+            help: Some("long help".to_string()),
+            epilog: Some("ending".to_string()),
+            short_help: Some("short".to_string()),
+            options_metavar: "<FLAGS>".to_string(),
+            add_help_option: true,
+            help_option: Some(custom_help),
+            no_args_is_help: true,
+            hidden: true,
+            deprecated: Some("use next".to_string()),
+            allow_extra_args: true,
+            allow_interspersed_args: false,
+            ignore_unknown_options: true,
+        };
+        let command = Command::new("configured")
+            .apply_config(config)
+            .expect("valid config")
+            .build();
+
+        assert_eq!(command.help.as_deref(), Some("long help"));
+        assert_eq!(command.epilog.as_deref(), Some("ending"));
+        assert_eq!(command.short_help.as_deref(), Some("short"));
+        assert_eq!(command.options_metavar, "<FLAGS>");
+        assert!(command.add_help_option);
+        assert!(command.help_option.is_some());
+        assert!(command.no_args_is_help);
+        assert!(command.hidden);
+        assert_eq!(command.deprecated.as_deref(), Some("use next"));
+        assert!(command.allow_extra_args);
+        assert!(!command.allow_interspersed_args);
+        assert!(command.ignore_unknown_options);
+    }
+
+    #[test]
+    fn command_config_rejects_nul_and_help_option_conflicts() {
+        let nul = CommandConfig {
+            help: Some("unsafe\0text".to_string()),
+            ..CommandConfig::default()
+        };
+        assert!(matches!(
+            nul.validate(),
+            Err(ConfigurationError::ContainsNul { field: "help" })
+        ));
+
+        let conflict = CommandConfig {
+            add_help_option: false,
+            help_option: Some(ClickOption::new(&["--assist"]).build()),
+            ..CommandConfig::default()
+        };
+        assert!(matches!(
+            conflict.validate(),
+            Err(ConfigurationError::Conflict {
+                first: "add_help_option",
+                second: "help_option",
+                ..
+            })
+        ));
     }
 }

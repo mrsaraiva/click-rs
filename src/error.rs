@@ -18,6 +18,110 @@ pub enum ParamType {
     Parameter,
 }
 
+/// Prior non-error outcome replaced by a cleanup failure before publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuppressedOutcome {
+    Completed,
+    HelpRequested,
+    ExplicitExit(i32),
+}
+
+/// Frozen callback-family identity shared by snapshots and foreign adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum CallbackFamily {
+    Command = 1,
+    Conversion = 2,
+    Parameter = 3,
+    Normalize = 4,
+    Completion = 5,
+    Result = 6,
+    HostStat = 7,
+    HostCanonicalize = 8,
+    HostReadDir = 9,
+    HostReadBytes = 10,
+    HostReadLine = 11,
+    HostReadHidden = 12,
+    HostReadKey = 13,
+}
+
+/// Frozen safe point at which cooperative cancellation was observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum CancellationStage {
+    BeforeParse = 1,
+    AdapterGateWait = 2,
+    BeforeConverter = 3,
+    AfterConverter = 4,
+    BeforeHost = 5,
+    AfterHost = 6,
+    BeforeCallback = 7,
+    BetweenChainCommands = 8,
+    ScopedPoll = 9,
+    AfterCallback = 10,
+}
+
+/// Stable semantic error identity used by snapshots and foreign projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum ClickErrorKind {
+    UsageError = 1000,
+    BadParameter = 1001,
+    MissingParameter = 1002,
+    NoSuchOption = 1003,
+    BadOptionUsage = 1004,
+    BadArgumentUsage = 1005,
+    InvalidValue = 1101,
+    InvalidLimit = 1102,
+    InputLimitExceeded = 1103,
+    Abort = 1200,
+    Cancelled = 1201,
+    UnsupportedHostOperation = 1300,
+    HostFailure = 1301,
+    ResourceUnsupported = 1302,
+    OutputLimitExceeded = 1303,
+    HostProtocolError = 1304,
+    HostDenied = 1305,
+    HostIoError = 1306,
+    HostResponseLimitExceeded = 1307,
+    ReentryDenied = 1403,
+    InvalidCommandGraph = 1500,
+    ContextDepthExceeded = 1501,
+    CleanupFailure = 1502,
+    InternalPanic = 1503,
+    ExecutionLimitExceeded = 1504,
+}
+
+/// Stable identity for a rejected owned configuration value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum ConfigurationErrorCode {
+    ContainsNul = 1,
+    Conflict = 2,
+}
+
+/// Closed validation failure returned before a configuration is applied.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ConfigurationError {
+    #[error("configuration field '{field}' contains NUL")]
+    ContainsNul { field: &'static str },
+    #[error("configuration fields '{first}' and '{second}' conflict: {reason}")]
+    Conflict {
+        first: &'static str,
+        second: &'static str,
+        reason: &'static str,
+    },
+}
+
+impl ConfigurationError {
+    pub fn code(&self) -> ConfigurationErrorCode {
+        match self {
+            Self::ContainsNul { .. } => ConfigurationErrorCode::ContainsNul,
+            Self::Conflict { .. } => ConfigurationErrorCode::Conflict,
+        }
+    }
+}
+
 impl fmt::Display for ParamType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -32,7 +136,7 @@ impl fmt::Display for ParamType {
 ///
 /// This struct holds contextual information that can be attached to errors
 /// to provide better error messages and help hints.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ErrorContext {
     /// The command path (e.g., "myapp subcommand")
     pub command_path: Option<String>,
@@ -103,6 +207,49 @@ fn join_param_hints(hints: &[String]) -> String {
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ClickError {
+    /// Internal structured control signal carrying generated help.
+    #[error("help requested")]
+    HelpRequested {
+        /// Exact generated help text before external Rich Click rendering.
+        help: String,
+    },
+
+    /// One primary failure with ordered cleanup failures and prior outcome data.
+    #[error("{primary}")]
+    Structured {
+        primary: Box<ClickError>,
+        secondary: Vec<ClickError>,
+        suppressed_outcome: Option<SuppressedOutcome>,
+    },
+
+    /// A request supplied a semantically invalid owned value.
+    #[error("{message}")]
+    InvalidValue { message: String },
+
+    /// A configurable limit was above its stable hard ceiling.
+    #[error("invalid limit {name}: {actual} exceeds hard ceiling {maximum}")]
+    InvalidLimit {
+        name: &'static str,
+        actual: u64,
+        maximum: u64,
+    },
+
+    /// Request input crossed one configured finite bound.
+    #[error("input limit {name} exceeded: {actual} > {maximum}")]
+    InputLimitExceeded {
+        name: &'static str,
+        actual: u64,
+        maximum: u64,
+    },
+
+    /// Cooperative cancellation observed at a deterministic safe point.
+    #[error("invocation cancelled at {stage:?}")]
+    Cancelled { stage: CancellationStage },
+
+    /// A callback attempted prohibited reentry through its active adapter.
+    #[error("reentry denied for {callback_family:?} callback")]
+    ReentryDenied { callback_family: CallbackFamily },
+
     /// A general usage error with the command.
     ///
     /// This is the base error type for command usage problems.
@@ -200,6 +347,78 @@ pub enum ClickError {
         hint: String,
     },
 
+    /// A structured invocation requested a capability that was not supplied.
+    #[error("Unsupported host operation: {family}.{operation}")]
+    UnsupportedHostOperation {
+        family: &'static str,
+        operation: &'static str,
+    },
+
+    /// An explicit host capability reported an operation failure.
+    #[error("Host operation {family}.{operation} failed: {message}")]
+    HostFailure {
+        family: &'static str,
+        operation: &'static str,
+        message: String,
+    },
+
+    /// A host returned a response that does not match the requested operation.
+    #[error("Host protocol error for {family}.{operation}: {violation}")]
+    HostProtocolError {
+        family: &'static str,
+        operation: &'static str,
+        violation: &'static str,
+    },
+
+    /// A host denied one explicit operation.
+    #[error("Host operation {family}.{operation} denied ({stable_code}): {message}")]
+    HostDenied {
+        family: &'static str,
+        operation: &'static str,
+        stable_code: u32,
+        message: String,
+    },
+
+    /// A host reported one explicit I/O failure.
+    #[error("Host operation {family}.{operation} I/O error ({stable_code}): {message}")]
+    HostIoError {
+        family: &'static str,
+        operation: &'static str,
+        stable_code: u32,
+        message: String,
+    },
+
+    /// A bounded host response or host-operation count exceeded its limit.
+    #[error(
+        "Host operation {family}.{operation} exceeded its limit ({actual} > {maximum}): {message}"
+    )]
+    HostResponseLimitExceeded {
+        family: &'static str,
+        operation: &'static str,
+        actual: u64,
+        maximum: u64,
+        message: String,
+    },
+
+    /// A Rust panic was contained before it crossed a public boundary.
+    #[error("{message}")]
+    InternalPanic { message: String },
+
+    /// Invocation execution accounting crossed a finite bound.
+    #[error("execution limit {name} exceeded: {actual} > {maximum}")]
+    ExecutionLimitExceeded {
+        name: &'static str,
+        actual: u64,
+        maximum: u64,
+    },
+
+    /// A context cleanup callback panicked after all cleanups were attempted.
+    #[error("{message}")]
+    CleanupFailure {
+        /// Stable owned cleanup failure text.
+        message: String,
+    },
+
     /// The user aborted the operation.
     ///
     /// This is typically raised when the user presses Ctrl+C or answers "no"
@@ -268,6 +487,43 @@ fn format_no_such_option(option_name: &str, possibilities: Option<&[String]>) ->
 }
 
 impl ClickError {
+    /// Stable error kind. Help and explicit exit are control outcomes and have
+    /// no error identity.
+    pub fn kind(&self) -> Option<ClickErrorKind> {
+        match self {
+            ClickError::Structured { primary, .. } => primary.kind(),
+            ClickError::HelpRequested { .. } | ClickError::Exit { .. } => None,
+            ClickError::UsageError { .. } => Some(ClickErrorKind::UsageError),
+            ClickError::InvalidValue { .. } => Some(ClickErrorKind::InvalidValue),
+            ClickError::InvalidLimit { .. } => Some(ClickErrorKind::InvalidLimit),
+            ClickError::InputLimitExceeded { .. } => Some(ClickErrorKind::InputLimitExceeded),
+            ClickError::Cancelled { .. } => Some(ClickErrorKind::Cancelled),
+            ClickError::BadParameter { .. } => Some(ClickErrorKind::BadParameter),
+            ClickError::MissingParameter { .. } => Some(ClickErrorKind::MissingParameter),
+            ClickError::NoSuchOption { .. } => Some(ClickErrorKind::NoSuchOption),
+            ClickError::BadOptionUsage { .. } => Some(ClickErrorKind::BadOptionUsage),
+            ClickError::BadArgumentUsage { .. } => Some(ClickErrorKind::BadArgumentUsage),
+            ClickError::FileError { .. } => Some(ClickErrorKind::ResourceUnsupported),
+            ClickError::UnsupportedHostOperation { .. } => {
+                Some(ClickErrorKind::UnsupportedHostOperation)
+            }
+            ClickError::HostFailure { .. } => Some(ClickErrorKind::HostFailure),
+            ClickError::HostProtocolError { .. } => Some(ClickErrorKind::HostProtocolError),
+            ClickError::HostDenied { .. } => Some(ClickErrorKind::HostDenied),
+            ClickError::HostIoError { .. } => Some(ClickErrorKind::HostIoError),
+            ClickError::HostResponseLimitExceeded { .. } => {
+                Some(ClickErrorKind::HostResponseLimitExceeded)
+            }
+            ClickError::ReentryDenied { .. } => Some(ClickErrorKind::ReentryDenied),
+            ClickError::InternalPanic { .. } => Some(ClickErrorKind::InternalPanic),
+            ClickError::ExecutionLimitExceeded { .. } => {
+                Some(ClickErrorKind::ExecutionLimitExceeded)
+            }
+            ClickError::CleanupFailure { .. } => Some(ClickErrorKind::CleanupFailure),
+            ClickError::Abort => Some(ClickErrorKind::Abort),
+        }
+    }
+
     /// Get the exit code for this error.
     ///
     /// Returns the appropriate exit code based on the error type:
@@ -276,14 +532,31 @@ impl ClickError {
     /// - Other errors: returns 1
     pub fn exit_code(&self) -> i32 {
         match self {
+            ClickError::Structured { primary, .. } => primary.exit_code(),
+            ClickError::HelpRequested { .. } => 0,
             ClickError::Exit { code } => *code,
-            ClickError::UsageError { .. }
+            ClickError::InvalidValue { .. }
+            | ClickError::InvalidLimit { .. }
+            | ClickError::InputLimitExceeded { .. }
+            | ClickError::UsageError { .. }
             | ClickError::BadParameter { .. }
             | ClickError::MissingParameter { .. }
             | ClickError::NoSuchOption { .. }
             | ClickError::BadOptionUsage { .. }
             | ClickError::BadArgumentUsage { .. } => 2,
-            ClickError::FileError { .. } | ClickError::Abort => 1,
+            ClickError::FileError { .. }
+            | ClickError::Cancelled { .. }
+            | ClickError::UnsupportedHostOperation { .. }
+            | ClickError::HostFailure { .. }
+            | ClickError::HostProtocolError { .. }
+            | ClickError::HostDenied { .. }
+            | ClickError::HostIoError { .. }
+            | ClickError::HostResponseLimitExceeded { .. }
+            | ClickError::ReentryDenied { .. }
+            | ClickError::InternalPanic { .. }
+            | ClickError::ExecutionLimitExceeded { .. }
+            | ClickError::CleanupFailure { .. }
+            | ClickError::Abort => 1,
         }
     }
 
@@ -350,9 +623,15 @@ impl ClickError {
 
     /// Check if this is a usage error (exit code 2).
     pub fn is_usage_error(&self) -> bool {
+        if let ClickError::Structured { primary, .. } = self {
+            return primary.is_usage_error();
+        }
         matches!(
             self,
-            ClickError::UsageError { .. }
+            ClickError::InvalidValue { .. }
+                | ClickError::InvalidLimit { .. }
+                | ClickError::InputLimitExceeded { .. }
+                | ClickError::UsageError { .. }
                 | ClickError::BadParameter { .. }
                 | ClickError::MissingParameter { .. }
                 | ClickError::NoSuchOption { .. }
@@ -364,6 +643,7 @@ impl ClickError {
     /// Get the error context, if any.
     pub fn context(&self) -> Option<&ErrorContext> {
         match self {
+            ClickError::Structured { primary, .. } => primary.context(),
             ClickError::UsageError { ctx, .. } => ctx.as_ref().map(|b| b.as_ref()),
             ClickError::BadParameter { ctx, .. } => ctx.as_ref().map(|b| b.as_ref()),
             ClickError::MissingParameter { ctx, .. } => ctx.as_ref().map(|b| b.as_ref()),
@@ -378,8 +658,21 @@ impl ClickError {
     ///
     /// This method consumes the error and returns a new error with the given context.
     pub fn with_context(self, ctx: ErrorContext) -> Self {
+        if let ClickError::Structured {
+            primary,
+            secondary,
+            suppressed_outcome,
+        } = self
+        {
+            return ClickError::Structured {
+                primary: Box::new(primary.with_context(ctx)),
+                secondary,
+                suppressed_outcome,
+            };
+        }
         let boxed = Some(Box::new(ctx));
         match self {
+            ClickError::Structured { .. } => unreachable!(),
             ClickError::UsageError { message, .. } => ClickError::UsageError {
                 message,
                 ctx: boxed,
@@ -640,6 +933,27 @@ mod tests {
     fn test_abort_display() {
         let err = ClickError::abort();
         assert_eq!(err.to_string(), "Aborted!");
+    }
+
+    #[test]
+    fn cancellation_and_reentry_have_frozen_structured_kinds() {
+        let cancelled = ClickError::Cancelled {
+            stage: CancellationStage::BeforeCallback,
+        };
+        assert_eq!(cancelled.kind(), Some(ClickErrorKind::Cancelled));
+        assert_eq!(cancelled.exit_code(), 1);
+        assert!(cancelled.to_string().contains("BeforeCallback"));
+
+        let reentry = ClickError::ReentryDenied {
+            callback_family: CallbackFamily::HostReadDir,
+        };
+        assert_eq!(reentry.kind(), Some(ClickErrorKind::ReentryDenied));
+        assert_eq!(reentry.exit_code(), 1);
+        assert!(reentry.to_string().contains("HostReadDir"));
+        assert_eq!(ClickErrorKind::Cancelled as u32, 1201);
+        assert_eq!(ClickErrorKind::ReentryDenied as u32, 1403);
+        assert_eq!(CancellationStage::AdapterGateWait as u16, 2);
+        assert_eq!(CallbackFamily::HostReadDir as u32, 9);
     }
 
     #[test]

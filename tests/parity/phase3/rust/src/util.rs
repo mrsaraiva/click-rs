@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use click::ClickError;
+use click::{ClickError, ClickValue, Context};
 
 #[derive(Clone, Default)]
 pub struct Output {
@@ -26,6 +26,26 @@ pub fn exit_code(result: &Result<(), ClickError>) -> i32 {
         Ok(()) => 0,
         Err(e) => e.exit_code(),
     }
+}
+
+pub fn param_str<'a>(ctx: &'a Context, name: &str) -> Option<&'a str> {
+    ctx.get_param(name).and_then(ClickValue::as_str)
+}
+
+pub fn param_bool(ctx: &Context, name: &str) -> bool {
+    ctx.get_param(name)
+        .and_then(ClickValue::as_bool)
+        .unwrap_or(false)
+}
+
+pub fn param_strings(ctx: &Context, name: &str) -> Vec<String> {
+    ctx.get_param(name)
+        .and_then(ClickValue::as_list)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(ClickValue::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 pub fn py_bool(value: bool) -> &'static str {

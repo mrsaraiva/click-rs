@@ -8,18 +8,23 @@
 //!
 //! Based on Python Click's `core.py:Option` class (line 2641+).
 
-use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::argument::AnyTypeConverter;
+use crate::argument::{CustomValueTypeConverter, StructuredValueTypeConverter, ValueTypeConverter};
 use crate::context::Context;
 use crate::error::ClickError;
 use crate::parameter::{Nargs, Parameter, ParameterCallback, ParameterConfig};
-use crate::types::{CompletionItem, StringType, TypeConverter, STRING};
+use crate::types::{
+    CompletionItem, CompletionProviderError, StringType, StructuredTypeConverter,
+    TypeConversionContext, TypeConversionError, TypeConverter, STRING,
+};
+use crate::value::{ClickValue, IntoClickValue};
 
 /// Custom shell completion callback type for option values.
-pub type ShellCompleteCallback = Arc<dyn Fn(&Context, &str) -> Vec<CompletionItem> + Send + Sync>;
+pub type ShellCompleteCallback = Arc<
+    dyn Fn(&Context, &str) -> Result<Vec<CompletionItem>, CompletionProviderError> + Send + Sync,
+>;
 
 // =============================================================================
 // Option Name Parsing
@@ -182,7 +187,7 @@ pub struct ClickOption {
     /// Type metavar (for help text).
     type_metavar: Option<String>,
     /// Type converter (type-erased).
-    type_converter: Arc<dyn AnyTypeConverter>,
+    type_converter: Arc<dyn ValueTypeConverter>,
 
     /// Custom shell completion callback for option values.
     shell_complete_callback: Option<ShellCompleteCallback>,
@@ -250,31 +255,41 @@ impl ClickOption {
     }
 
     /// Get the type converter for this option.
-    pub fn type_converter(&self) -> &dyn AnyTypeConverter {
+    pub fn type_converter(&self) -> &dyn ValueTypeConverter {
         self.type_converter.as_ref()
     }
 
     /// Convert a string value using this option's type converter.
-    /// Returns the converted value as a boxed Any type.
-    pub fn convert_any(&self, value: &str) -> Result<Box<dyn Any + Send + Sync>, String> {
-        self.type_converter.convert_any(value)
+    pub fn convert_value(
+        &self,
+        value: &str,
+        context: TypeConversionContext<'_>,
+    ) -> Result<ClickValue, TypeConversionError> {
+        self.type_converter.convert_value(value, context)
     }
 
     /// Convert multiple string values using this option's type converter.
-    /// Returns the converted value as a boxed Any type.
-    pub fn convert_multi(&self, values: &[String]) -> Result<Box<dyn Any + Send + Sync>, String> {
-        self.type_converter.convert_multi(values)
+    pub fn convert_values(
+        &self,
+        values: &[String],
+        context: TypeConversionContext<'_>,
+    ) -> Result<ClickValue, TypeConversionError> {
+        self.type_converter.convert_values(values, context)
     }
 
     /// Get shell completions for this option value.
     ///
     /// If a custom shell completion callback is set, it takes precedence over
     /// type-driven completions.
-    pub fn get_completions(&self, ctx: &Context, incomplete: &str) -> Vec<CompletionItem> {
+    pub fn get_completions(
+        &self,
+        ctx: &Context,
+        incomplete: &str,
+    ) -> Result<Vec<CompletionItem>, CompletionProviderError> {
         if let Some(ref callback) = self.shell_complete_callback {
             callback(ctx, incomplete)
         } else {
-            self.type_converter.shell_complete(incomplete)
+            Ok(self.type_converter.shell_complete(incomplete))
         }
     }
 
@@ -443,7 +458,7 @@ pub struct OptionBuilder {
     metavar: Option<String>,
     type_name: String,
     type_metavar: Option<String>,
-    type_converter: Option<Arc<dyn AnyTypeConverter>>,
+    type_converter: Option<Arc<dyn ValueTypeConverter>>,
     shell_complete_callback: Option<ShellCompleteCallback>,
     nargs: Nargs,
     callback: Option<ParameterCallback>,
@@ -585,11 +600,7 @@ impl OptionBuilder {
     /// Set a callback invoked after conversion.
     pub fn callback<F>(mut self, callback: F) -> Self
     where
-        F: Fn(
-                &Context,
-                &dyn Parameter,
-                Arc<dyn Any + Send + Sync>,
-            ) -> Result<Arc<dyn Any + Send + Sync>, ClickError>
+        F: Fn(&Context, &dyn Parameter, ClickValue) -> Result<ClickValue, ClickError>
             + Send
             + Sync
             + 'static,
@@ -601,7 +612,10 @@ impl OptionBuilder {
     /// Set a custom shell completion callback for option values.
     pub fn shell_complete<F>(mut self, callback: F) -> Self
     where
-        F: Fn(&Context, &str) -> Vec<CompletionItem> + Send + Sync + 'static,
+        F: Fn(&Context, &str) -> Result<Vec<CompletionItem>, CompletionProviderError>
+            + Send
+            + Sync
+            + 'static,
     {
         self.shell_complete_callback = Some(Arc::new(callback));
         self
@@ -641,27 +655,35 @@ impl OptionBuilder {
     }
 
     /// Set the type converter for this option.
-    pub fn type_<T: TypeConverter<Value = String> + Send + Sync + 'static>(
-        mut self,
-        type_: T,
-    ) -> Self {
+    pub fn type_<T>(mut self, type_: T) -> Self
+    where
+        T: StructuredTypeConverter + Send + Sync + 'static,
+        T::Value: IntoClickValue + Send + Sync + 'static,
+    {
+        if type_.is_composite() {
+            self.nargs = Nargs::Count(type_.arity());
+        }
         self.type_name = type_.name().to_string();
         self.type_metavar = type_.get_metavar();
-        self.type_converter = Some(Arc::new(type_));
+        self.type_converter = Some(Arc::new(StructuredValueTypeConverter(type_)));
         self
     }
 
-    /// Set the type using any TypeConverter (storing name and metavar).
-    pub fn type_any<
-        V: Send + Sync + 'static,
-        T: TypeConverter<Value = V> + Send + Sync + 'static,
-    >(
-        mut self,
-        type_: T,
-    ) -> Self {
+    /// Set an application-defined Rust converter.
+    ///
+    /// Its execution semantics remain available to Rust, while its structured
+    /// descriptor is always the closed custom-converter variant.
+    pub fn custom_type<T>(mut self, type_: T) -> Self
+    where
+        T: TypeConverter + Send + Sync + 'static,
+        T::Value: IntoClickValue + Send + Sync + 'static,
+    {
+        if type_.is_composite() {
+            self.nargs = Nargs::Count(type_.arity());
+        }
         self.type_name = type_.name().to_string();
         self.type_metavar = type_.get_metavar();
-        self.type_converter = Some(Arc::new(type_));
+        self.type_converter = Some(Arc::new(CustomValueTypeConverter(type_)));
         self
     }
 
@@ -688,8 +710,9 @@ impl OptionBuilder {
             callback: self.callback,
         };
 
-        let type_converter: Arc<dyn AnyTypeConverter> =
-            self.type_converter.unwrap_or_else(|| Arc::new(StringType));
+        let type_converter: Arc<dyn ValueTypeConverter> = self
+            .type_converter
+            .unwrap_or_else(|| Arc::new(StructuredValueTypeConverter(StringType)));
 
         ClickOption {
             config,
@@ -917,7 +940,7 @@ mod tests {
 
     #[test]
     fn test_option_with_custom_type() {
-        let opt = ClickOption::new(&["--count"]).type_any(INT).build();
+        let opt = ClickOption::new(&["--count"]).type_(INT).build();
 
         assert_eq!(opt.get_metavar(), Some("INTEGER".to_string()));
     }

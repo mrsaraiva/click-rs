@@ -4,8 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-click = { path = "../../../../" }
+click = { package = "click-rs", path = "../../../../" }
 tempfile = "3.0"
 
 [workspace]
-tempfile = "3.0"

@@ -42,45 +42,24 @@ fn completion_output(shell: &str, env: &[(&str, &str)]) -> String {
 pub fn run() {
     println!("=== Completion ===");
 
-    let out = completion_output(
-        "bash",
-        &[
-            ("COMP_WORDS", "cli b"),
-            ("COMP_CWORD", "1"),
-        ],
-    );
+    let out = completion_output("bash", &[("COMP_WORDS", "cli b"), ("COMP_CWORD", "1")]);
     println!("# bash group:");
     println!("  exit_code: 0");
     println!("  output: {}", py_repr(&out));
 
-    let out = completion_output(
-        "zsh",
-        &[
-            ("COMP_WORDS", "cli b"),
-            ("COMP_CWORD", "1"),
-        ],
-    );
+    let out = completion_output("zsh", &[("COMP_WORDS", "cli b"), ("COMP_CWORD", "1")]);
     println!("# zsh group:");
     println!("  exit_code: 0");
     println!("  output: {}", py_repr(&out));
 
-    let out = completion_output(
-        "fish",
-        &[
-            ("COMP_WORDS", "cli b"),
-            ("COMP_CWORD", "b"),
-        ],
-    );
+    let out = completion_output("fish", &[("COMP_WORDS", "cli b"), ("COMP_CWORD", "b")]);
     println!("# fish group:");
     println!("  exit_code: 0");
     println!("  output: {}", py_repr(&out));
 
     let out = completion_output(
         "bash",
-        &[
-            ("COMP_WORDS", "cli build --"),
-            ("COMP_CWORD", "2"),
-        ],
+        &[("COMP_WORDS", "cli build --"), ("COMP_CWORD", "2")],
     );
     println!("# bash options:");
     println!("  exit_code: 0");
@@ -88,10 +67,7 @@ pub fn run() {
 
     let out = completion_output(
         "zsh",
-        &[
-            ("COMP_WORDS", "cli build --"),
-            ("COMP_CWORD", "2"),
-        ],
+        &[("COMP_WORDS", "cli build --"), ("COMP_CWORD", "2")],
     );
     println!("# zsh options:");
     println!("  exit_code: 0");
@@ -99,13 +75,9 @@ pub fn run() {
 
     let out = completion_output(
         "fish",
-        &[
-            ("COMP_WORDS", "cli build --"),
-            ("COMP_CWORD", "--"),
-        ],
+        &[("COMP_WORDS", "cli build --"), ("COMP_CWORD", "--")],
     );
     println!("# fish options:");
     println!("  exit_code: 0");
     println!("  output: {}", py_repr(&out));
 }
-

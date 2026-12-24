@@ -4,6 +4,7 @@ use click::command::Command;
 use click::error::ClickError;
 use click::option::ClickOption;
 use click::testing::{make_test_context, CliRunner, InvokeResult, IsolatedFilesystem};
+use click::ClickValue;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -70,7 +71,7 @@ fn test_cli_runner_charset_decoding() {
         .callback(|_ctx| {
             let mut out = std::io::stdout();
             out.write_all(&[0xE9]).unwrap(); // "é" in latin-1
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build();
 
@@ -98,7 +99,9 @@ fn test_cli_runner_chaining() {
 
 #[test]
 fn test_invoke_simple_command() {
-    let cmd = Command::new("test").callback(|_ctx| Ok(())).build();
+    let cmd = Command::new("test")
+        .callback(|_ctx| Ok(ClickValue::Null))
+        .build();
 
     let runner = CliRunner::new();
     let result = runner.invoke(&cmd, &[]);
@@ -111,7 +114,7 @@ fn test_invoke_simple_command() {
 fn test_invoke_command_with_args() {
     let cmd = Command::new("greet")
         .option(ClickOption::new(&["--name"]).default("World").build())
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(ClickValue::Null))
         .build();
 
     let runner = CliRunner::new();
@@ -156,7 +159,7 @@ fn test_invoke_with_env_override() {
             if let Ok(val) = std::env::var("CLICK_TEST_VAR") {
                 *captured_clone.lock().unwrap() = val;
             }
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build();
 
@@ -169,7 +172,9 @@ fn test_invoke_with_env_override() {
 
 #[test]
 fn test_invoke_with_input() {
-    let cmd = Command::new("test").callback(|_ctx| Ok(())).build();
+    let cmd = Command::new("test")
+        .callback(|_ctx| Ok(ClickValue::Null))
+        .build();
 
     let runner = CliRunner::new();
     let result = runner.invoke_with_input(&cmd, &[], Some("input data"));
@@ -179,7 +184,9 @@ fn test_invoke_with_input() {
 
 #[test]
 fn test_invoke_isolated() {
-    let cmd = Command::new("test").callback(|_ctx| Ok(())).build();
+    let cmd = Command::new("test")
+        .callback(|_ctx| Ok(ClickValue::Null))
+        .build();
 
     let runner = CliRunner::new();
     let result = runner.invoke_isolated(&cmd, &[]);
@@ -477,7 +484,7 @@ fn test_callback_is_invoked() {
     let cmd = Command::new("test")
         .callback(move |_ctx| {
             called_clone.store(true, Ordering::SeqCst);
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build();
 
@@ -495,10 +502,10 @@ fn test_callback_receives_params() {
     let cmd = Command::new("test")
         .option(ClickOption::new(&["--name"]).default("default").build())
         .callback(move |ctx| {
-            if let Some(name) = ctx.get_param::<String>("name") {
-                *received_name_clone.lock().unwrap() = name.clone();
+            if let Some(name) = ctx.get_param("name").and_then(ClickValue::as_str) {
+                *received_name_clone.lock().unwrap() = name.to_owned();
             }
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build();
 
@@ -516,7 +523,7 @@ fn test_multiple_invocations() {
     let cmd = Command::new("test")
         .callback(move |_ctx| {
             count_clone.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build();
 

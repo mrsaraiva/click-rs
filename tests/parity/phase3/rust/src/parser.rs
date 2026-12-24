@@ -7,7 +7,9 @@ use click::command::Command;
 use click::option::ClickOption;
 use click::parameter::Nargs;
 
-use crate::util::{exit_code, py_bool, py_list, py_repr, Output};
+use crate::util::{
+    exit_code, param_bool, param_str, param_strings, py_bool, py_list, py_repr, Output,
+};
 
 /// Run all parser tests.
 pub fn run() {
@@ -24,15 +26,13 @@ fn test_short_options() {
     // Single short option flag
     let out = Output::new();
     let cmd1 = Command::new("cmd1")
-        .option(ClickOption::new(&["-v", "--verbose"]).flag("true").build())
+        .option(ClickOption::new(&["-v", "--verbose"]).bool_flag().build())
         .callback({
             let out = out.clone();
             move |ctx| {
-                let verbose = ctx
-                    .get_param::<String>("verbose")
-                    .map_or(false, |v| v == "true");
+                let verbose = param_bool(ctx, "verbose");
                 out.push(format!("verbose={}", py_bool(verbose)));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -49,12 +49,12 @@ fn test_short_options() {
         .callback({
             let out = out.clone();
             move |ctx| {
-                let name = ctx.get_param::<String>("name").map(|s| s.as_str());
+                let name = param_str(ctx, "name");
                 match name {
                     Some(s) => out.push(format!("name={}", s)),
                     None => out.push("name=None"),
                 }
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -71,12 +71,12 @@ fn test_short_options() {
         .callback({
             let out = out.clone();
             move |ctx| {
-                let name = ctx.get_param::<String>("name").map(|s| s.as_str());
+                let name = param_str(ctx, "name");
                 match name {
                     Some(s) => out.push(format!("name={}", s)),
                     None => out.push("name=None"),
                 }
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -89,22 +89,22 @@ fn test_short_options() {
     // Grouped short flags (-abc)
     let out = Output::new();
     let cmd3 = Command::new("cmd3")
-        .option(ClickOption::new(&["-a"]).flag("true").build())
-        .option(ClickOption::new(&["-b"]).flag("true").build())
-        .option(ClickOption::new(&["-c"]).flag("true").build())
+        .option(ClickOption::new(&["-a"]).bool_flag().build())
+        .option(ClickOption::new(&["-b"]).bool_flag().build())
+        .option(ClickOption::new(&["-c"]).bool_flag().build())
         .callback({
             let out = out.clone();
             move |ctx| {
-                let a = ctx.get_param::<String>("a").map_or(false, |v| v == "true");
-                let b = ctx.get_param::<String>("b").map_or(false, |v| v == "true");
-                let c = ctx.get_param::<String>("c").map_or(false, |v| v == "true");
+                let a = param_bool(ctx, "a");
+                let b = param_bool(ctx, "b");
+                let c = param_bool(ctx, "c");
                 out.push(format!(
                     "a={} b={} c={}",
                     py_bool(a),
                     py_bool(b),
                     py_bool(c)
                 ));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -117,22 +117,22 @@ fn test_short_options() {
     // Partial grouped flags
     let out = Output::new();
     let cmd3 = Command::new("cmd3")
-        .option(ClickOption::new(&["-a"]).flag("true").build())
-        .option(ClickOption::new(&["-b"]).flag("true").build())
-        .option(ClickOption::new(&["-c"]).flag("true").build())
+        .option(ClickOption::new(&["-a"]).bool_flag().build())
+        .option(ClickOption::new(&["-b"]).bool_flag().build())
+        .option(ClickOption::new(&["-c"]).bool_flag().build())
         .callback({
             let out = out.clone();
             move |ctx| {
-                let a = ctx.get_param::<String>("a").map_or(false, |v| v == "true");
-                let b = ctx.get_param::<String>("b").map_or(false, |v| v == "true");
-                let c = ctx.get_param::<String>("c").map_or(false, |v| v == "true");
+                let a = param_bool(ctx, "a");
+                let b = param_bool(ctx, "b");
+                let c = param_bool(ctx, "c");
                 out.push(format!(
                     "a={} b={} c={}",
                     py_bool(a),
                     py_bool(b),
                     py_bool(c)
                 ));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -153,9 +153,9 @@ fn test_long_options() {
         .callback({
             let out = out.clone();
             move |ctx| {
-                let name = ctx.get_param::<String>("name").map(|s| s.as_str());
+                let name = param_str(ctx, "name");
                 out.push(format!("name={}", name.unwrap_or("None")));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -172,9 +172,9 @@ fn test_long_options() {
         .callback({
             let out = out.clone();
             move |ctx| {
-                let name = ctx.get_param::<String>("name").map(|s| s.as_str());
+                let name = param_str(ctx, "name");
                 out.push(format!("name={}", name.unwrap_or("None")));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -187,15 +187,13 @@ fn test_long_options() {
     // Long flag
     let out = Output::new();
     let cmd2 = Command::new("cmd2")
-        .option(ClickOption::new(&["--verbose"]).flag("true").build())
+        .option(ClickOption::new(&["--verbose"]).bool_flag().build())
         .callback({
             let out = out.clone();
             move |ctx| {
-                let verbose = ctx
-                    .get_param::<String>("verbose")
-                    .map_or(false, |v| v == "true");
+                let verbose = param_bool(ctx, "verbose");
                 out.push(format!("verbose={}", py_bool(verbose)));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -212,9 +210,9 @@ fn test_long_options() {
         .callback({
             let out = out.clone();
             move |ctx| {
-                let name = ctx.get_param::<String>("name").map(|s| s.as_str());
+                let name = param_str(ctx, "name");
                 out.push(format!("name={}", name.unwrap_or("None")));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -230,19 +228,19 @@ fn test_double_dash_terminator() {
 
     let make_cmd = |out: Output| {
         Command::new("cmd")
-            .option(ClickOption::new(&["--verbose", "-v"]).flag("true").build())
-            .argument(Argument::new("args").nargs(Nargs::Variadic).required(false).build())
+            .option(ClickOption::new(&["--verbose", "-v"]).bool_flag().build())
+            .argument(
+                Argument::new("args")
+                    .nargs(Nargs::Variadic)
+                    .required(false)
+                    .build(),
+            )
             .callback(move |ctx| {
-                let verbose = ctx
-                    .get_param::<String>("verbose")
-                    .map_or(false, |v| v == "true");
-                let args = ctx
-                    .get_param::<Vec<String>>("args")
-                    .cloned()
-                    .unwrap_or_default();
+                let verbose = param_bool(ctx, "verbose");
+                let args = param_strings(ctx, "args");
                 out.push(format!("verbose={}", py_bool(verbose)));
                 out.push(format!("args={}", py_list(&args)));
-                Ok(())
+                Ok(().into())
             })
             .build()
     };
@@ -292,20 +290,23 @@ fn test_mixed_options_and_arguments() {
     // Options before argument
     let out = Output::new();
     let cmd = Command::new("cmd")
-        .option(ClickOption::new(&["--count", "-c"]).default("1").build())
+        .option(
+            ClickOption::new(&["--count", "-c"])
+                .default("1")
+                .type_(click::INT)
+                .build(),
+        )
         .argument(Argument::new("name").build())
         .callback({
             let out = out.clone();
             move |ctx| {
-                let count: i32 = ctx
-                    .get_param::<String>("count")
-                    .map(|s| s.as_str())
-                    .unwrap_or("1")
-                    .parse()
+                let count = ctx
+                    .get_param("count")
+                    .and_then(click::ClickValue::as_i64)
                     .unwrap_or(1);
-                let name = ctx.get_param::<String>("name").map(|s| s.as_str()).unwrap_or("");
+                let name = param_str(ctx, "name").unwrap_or("");
                 out.push(format!("count={} name={}", count, name));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -318,20 +319,23 @@ fn test_mixed_options_and_arguments() {
     // Argument before options (interspersed)
     let out = Output::new();
     let cmd = Command::new("cmd")
-        .option(ClickOption::new(&["--count", "-c"]).default("1").build())
+        .option(
+            ClickOption::new(&["--count", "-c"])
+                .default("1")
+                .type_(click::INT)
+                .build(),
+        )
         .argument(Argument::new("name").build())
         .callback({
             let out = out.clone();
             move |ctx| {
-                let count: i32 = ctx
-                    .get_param::<String>("count")
-                    .map(|s| s.as_str())
-                    .unwrap_or("1")
-                    .parse()
+                let count = ctx
+                    .get_param("count")
+                    .and_then(click::ClickValue::as_i64)
                     .unwrap_or(1);
-                let name = ctx.get_param::<String>("name").map(|s| s.as_str()).unwrap_or("");
+                let name = param_str(ctx, "name").unwrap_or("");
                 out.push(format!("count={} name={}", count, name));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -344,24 +348,28 @@ fn test_mixed_options_and_arguments() {
     // Files with flag interspersed
     let out = Output::new();
     let cmd2 = Command::new("cmd2")
-        .option(ClickOption::new(&["--flag", "-f"]).flag("true").build())
-        .argument(Argument::new("files").nargs(Nargs::Variadic).required(false).build())
+        .option(ClickOption::new(&["--flag", "-f"]).bool_flag().build())
+        .argument(
+            Argument::new("files")
+                .nargs(Nargs::Variadic)
+                .required(false)
+                .build(),
+        )
         .callback({
             let out = out.clone();
             move |ctx| {
-                let flag = ctx
-                    .get_param::<String>("flag")
-                    .map_or(false, |v| v == "true");
-                let files = ctx
-                    .get_param::<Vec<String>>("files")
-                    .cloned()
-                    .unwrap_or_default();
+                let flag = param_bool(ctx, "flag");
+                let files = param_strings(ctx, "files");
                 out.push(format!("flag={} files={}", py_bool(flag), py_list(&files)));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
-    let result = cmd2.main(vec!["a.txt".to_string(), "-f".to_string(), "b.txt".to_string()]);
+    let result = cmd2.main(vec![
+        "a.txt".to_string(),
+        "-f".to_string(),
+        "b.txt".to_string(),
+    ]);
     println!("# Files with flag interspersed (a.txt -f b.txt):");
     println!("  args: {:?}", vec!["a.txt", "-f", "b.txt"]);
     println!("  output: {}", py_repr(&out.lines().join("\n")));
@@ -372,9 +380,9 @@ fn test_unknown_option_errors() {
     println!("\n=== Unknown Option Errors ===");
 
     let cmd = Command::new("cmd")
-        .option(ClickOption::new(&["--help-me"]).flag("true").build())
-        .option(ClickOption::new(&["--verbose", "-v"]).flag("true").build())
-        .callback(|_ctx| Ok(()))
+        .option(ClickOption::new(&["--help-me"]).bool_flag().build())
+        .option(ClickOption::new(&["--verbose", "-v"]).bool_flag().build())
+        .callback(|_ctx| Ok(().into()))
         .build();
 
     // Unknown long option

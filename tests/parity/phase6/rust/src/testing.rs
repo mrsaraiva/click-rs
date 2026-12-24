@@ -14,7 +14,7 @@ pub fn run() {
         .callback(|_ctx| {
             println!("out");
             eprintln!("err");
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -28,7 +28,9 @@ pub fn run() {
     if result.exit_code != 0 {
         eprintln!(
             "unexpected error: {}",
-            result.exception_message.unwrap_or_else(|| "unknown".to_string())
+            result
+                .exception_message
+                .unwrap_or_else(|| "unknown".to_string())
         );
         std::process::exit(1);
     }

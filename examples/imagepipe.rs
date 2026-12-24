@@ -14,7 +14,15 @@
 
 use std::sync::{Arc, Mutex};
 
-use click::{echo, ClickOption, Command, CommandLike, Group};
+use click::{echo, ClickOption, ClickValue, Command, CommandLike, Group};
+
+fn strings(value: &ClickValue) -> impl Iterator<Item = &str> {
+    value
+        .as_list()
+        .into_iter()
+        .flatten()
+        .filter_map(ClickValue::as_str)
+}
 
 /// Simulated image with metadata
 #[derive(Clone, Debug)]
@@ -102,11 +110,11 @@ fn open_cmd(stream: ImageStream) -> Command {
                 .build(),
         )
         .callback(move |ctx| {
-            let images = ctx.get_param::<Vec<String>>("image");
+            let images = ctx.get_param("image");
 
             if let Some(image_paths) = images {
                 let mut stream_guard = stream.lock().unwrap();
-                for path in image_paths {
+                for path in strings(image_paths) {
                     if path == "-" {
                         echo("Opening '<stdin>'", true, false, None);
                         let img = SimulatedImage {
@@ -122,7 +130,7 @@ fn open_cmd(stream: ImageStream) -> Command {
                     }
                 }
             }
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -139,8 +147,8 @@ fn save_cmd(stream: ImageStream) -> Command {
         )
         .callback(move |ctx| {
             let filename_pattern = ctx
-                .get_param::<String>("filename")
-                .map(|s| s.as_str())
+                .get_param("filename")
+                .and_then(ClickValue::as_str)
                 .unwrap_or("processed-{:04}.png");
 
             let stream_guard = stream.lock().unwrap();
@@ -154,7 +162,7 @@ fn save_cmd(stream: ImageStream) -> Command {
                     None,
                 );
             }
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -176,7 +184,7 @@ fn display_cmd(stream: ImageStream) -> Command {
                     None,
                 );
             }
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -197,10 +205,12 @@ fn resize_cmd(stream: ImageStream) -> Command {
         )
         .callback(move |ctx| {
             let width: Option<u32> = ctx
-                .get_param::<String>("width")
+                .get_param("width")
+                .and_then(ClickValue::as_str)
                 .and_then(|s| s.parse().ok());
             let height: Option<u32> = ctx
-                .get_param::<String>("height")
+                .get_param("height")
+                .and_then(ClickValue::as_str)
                 .and_then(|s| s.parse().ok());
 
             let mut stream_guard = stream.lock().unwrap();
@@ -225,7 +235,7 @@ fn resize_cmd(stream: ImageStream) -> Command {
                 image.width = final_w;
                 image.height = final_h;
             }
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -241,7 +251,8 @@ fn crop_cmd(stream: ImageStream) -> Command {
         )
         .callback(move |ctx| {
             let border: Option<u32> = ctx
-                .get_param::<String>("border")
+                .get_param("border")
+                .and_then(ClickValue::as_str)
                 .and_then(|s| s.parse().ok());
 
             if let Some(b) = border {
@@ -262,7 +273,7 @@ fn crop_cmd(stream: ImageStream) -> Command {
                     image.height = new_h.max(1);
                 }
             }
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -279,7 +290,8 @@ fn blur_cmd(stream: ImageStream) -> Command {
         )
         .callback(move |ctx| {
             let radius: u32 = ctx
-                .get_param::<String>("radius")
+                .get_param("radius")
+                .and_then(ClickValue::as_str)
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(2);
 
@@ -292,7 +304,7 @@ fn blur_cmd(stream: ImageStream) -> Command {
                     None,
                 );
             }
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -309,7 +321,8 @@ fn sharpen_cmd(stream: ImageStream) -> Command {
         )
         .callback(move |ctx| {
             let factor: f64 = ctx
-                .get_param::<String>("factor")
+                .get_param("factor")
+                .and_then(ClickValue::as_str)
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(2.0);
 
@@ -322,7 +335,7 @@ fn sharpen_cmd(stream: ImageStream) -> Command {
                     None,
                 );
             }
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -341,7 +354,7 @@ fn emboss_cmd(stream: ImageStream) -> Command {
                     None,
                 );
             }
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }

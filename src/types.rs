@@ -9,8 +9,14 @@ use std::io::{self, Read, Write};
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime as ChronoDateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 use uuid::Uuid;
+
+use crate::error::{CallbackFamily, ClickError};
+use crate::host::{
+    FileKind, FilesystemHost, FilesystemHostError, InvocationLimits, LogicalCwd, PathFlavor,
+};
+use crate::value::{ClickDateTime, ClickFloat, ClickValue, ClickValueTag, IntoClickValue};
 
 /// Format a float value like Python does (always show decimal point for whole numbers).
 fn format_float(value: f64) -> String {
@@ -21,9 +27,1106 @@ fn format_float(value: f64) -> String {
     }
 }
 
+fn trim_ascii_edge_whitespace(value: &str) -> &str {
+    value.trim_matches(|character| matches!(character, '\u{0009}'..='\u{000d}' | '\u{0020}'))
+}
+
+fn parse_click_float(value: &str) -> Option<f64> {
+    if value.eq_ignore_ascii_case("nan")
+        || value.eq_ignore_ascii_case("+nan")
+        || value.eq_ignore_ascii_case("-nan")
+    {
+        return Some(f64::NAN);
+    }
+    if value.eq_ignore_ascii_case("inf")
+        || value.eq_ignore_ascii_case("infinity")
+        || value.eq_ignore_ascii_case("+inf")
+        || value.eq_ignore_ascii_case("+infinity")
+    {
+        return Some(f64::INFINITY);
+    }
+    if value.eq_ignore_ascii_case("-inf") || value.eq_ignore_ascii_case("-infinity") {
+        return Some(f64::NEG_INFINITY);
+    }
+
+    let bytes = value.as_bytes();
+    let mut index = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let integer_start = index;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    let integer_digits = index - integer_start;
+
+    let mut fraction_digits = 0;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let fraction_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        fraction_digits = index - fraction_start;
+    }
+    if integer_digits == 0 && fraction_digits == 0 {
+        return None;
+    }
+
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exponent_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if exponent_start == index {
+            return None;
+        }
+    }
+
+    (index == bytes.len())
+        .then(|| value.parse::<f64>().ok())
+        .flatten()
+}
+
+// =============================================================================
+// Canonical parameter type descriptors
+// =============================================================================
+
+/// Finite validation limits for an owned [`ParameterTypeDescriptor`] tree.
+///
+/// Counts and byte lengths use fixed-width fields so the same limits can be
+/// projected through snapshots and foreign-language bindings without relying
+/// on the native pointer width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ParameterTypeLimits {
+    pub max_depth: u64,
+    pub max_descriptors: u64,
+    pub max_collection_items: u64,
+    pub max_string_bytes: u64,
+    pub max_total_string_bytes: u64,
+}
+
+impl ParameterTypeLimits {
+    pub const DEFAULT_MAX_DEPTH: u64 = 32;
+    pub const DEFAULT_MAX_DESCRIPTORS: u64 = 65_536;
+    pub const DEFAULT_MAX_COLLECTION_ITEMS: u64 = 16_384;
+    pub const DEFAULT_MAX_STRING_BYTES: u64 = 1024 * 1024;
+    pub const DEFAULT_MAX_TOTAL_STRING_BYTES: u64 = 16 * 1024 * 1024;
+
+    pub const HARD_MAX_DEPTH: u64 = 64;
+    pub const HARD_MAX_DESCRIPTORS: u64 = 1_000_000;
+    pub const HARD_MAX_COLLECTION_ITEMS: u64 = 65_536;
+    pub const HARD_MAX_STRING_BYTES: u64 = 16 * 1024 * 1024;
+    pub const HARD_MAX_TOTAL_STRING_BYTES: u64 = 64 * 1024 * 1024;
+}
+
+impl Default for ParameterTypeLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: Self::DEFAULT_MAX_DEPTH,
+            max_descriptors: Self::DEFAULT_MAX_DESCRIPTORS,
+            max_collection_items: Self::DEFAULT_MAX_COLLECTION_ITEMS,
+            max_string_bytes: Self::DEFAULT_MAX_STRING_BYTES,
+            max_total_string_bytes: Self::DEFAULT_MAX_TOTAL_STRING_BYTES,
+        }
+    }
+}
+
+/// A finite resource tracked while validating a parameter type descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParameterTypeLimit {
+    Depth,
+    Descriptors,
+    CollectionItems,
+    StringBytes,
+    TotalStringBytes,
+}
+
+/// The stable reason a parameter type cannot participate in structured ABI
+/// construction or invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UnsupportedParameterType {
+    /// The converter is supplied by Rust application code and has no closed
+    /// foreign-language construction contract.
+    CustomConverter,
+    /// Conversion creates a Rust file resource or process stream.
+    FileResource,
+}
+
+/// Stable numeric discriminant for [`ParameterTypeDescriptor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u16)]
+pub enum ParameterTypeTag {
+    String = 1,
+    Unprocessed = 2,
+    Int = 3,
+    Float = 4,
+    Bool = 5,
+    Uuid = 6,
+    IntRange = 7,
+    FloatRange = 8,
+    DateTime = 9,
+    Choice = 10,
+    Path = 11,
+    Tuple = 12,
+    Custom = 13,
+    ExcludedResource = 14,
+}
+
+/// A closed, owned description of parameter conversion semantics.
+///
+/// Construct a validated descriptor with [`ParameterTypeDescriptor::try_new`].
+/// Collection order is semantic and is never sorted during validation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParameterTypeKind {
+    String,
+    Int,
+    Float,
+    Bool,
+    Uuid,
+    Unprocessed,
+    IntRange {
+        min: Option<i64>,
+        max: Option<i64>,
+        min_open: bool,
+        max_open: bool,
+        clamp: bool,
+    },
+    FloatRange {
+        min: Option<ClickFloat>,
+        max: Option<ClickFloat>,
+        min_open: bool,
+        max_open: bool,
+        clamp: bool,
+    },
+    DateTime {
+        formats: Vec<String>,
+    },
+    Choice {
+        choices: Vec<String>,
+        case_sensitive: bool,
+    },
+    Path {
+        exists: bool,
+        file_okay: bool,
+        dir_okay: bool,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+        resolve_path: bool,
+        allow_dash: bool,
+    },
+    Tuple {
+        elements: Vec<ParameterTypeDescriptor>,
+    },
+    Unsupported {
+        name: String,
+        reason: UnsupportedParameterType,
+    },
+}
+
+/// A validated, immutable parameter type descriptor.
+///
+/// Its private payload prevents callers from bypassing finite limits and
+/// semantic validation after construction.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ParameterTypeDescriptor {
+    kind: ParameterTypeKind,
+}
+
+impl ParameterTypeDescriptor {
+    /// Validate and own a descriptor using the default finite limits.
+    pub fn try_new(kind: ParameterTypeKind) -> Result<Self, ParameterTypeDescriptorError> {
+        Self::try_new_with_limits(kind, ParameterTypeLimits::default())
+    }
+
+    /// Validate and own a descriptor using caller-supplied finite limits.
+    pub fn try_new_with_limits(
+        kind: ParameterTypeKind,
+        limits: ParameterTypeLimits,
+    ) -> Result<Self, ParameterTypeDescriptorError> {
+        let descriptor = Self { kind };
+        descriptor.validate(limits)?;
+        Ok(descriptor)
+    }
+
+    /// Construct an explicit unsupported descriptor after validating the
+    /// borrowed name before allocating its owned copy.
+    pub fn try_unsupported_with_limits(
+        name: &str,
+        reason: UnsupportedParameterType,
+        limits: ParameterTypeLimits,
+    ) -> Result<Self, ParameterTypeDescriptorError> {
+        preflight_unsupported_name(name, limits)?;
+        Self::try_new_with_limits(
+            ParameterTypeKind::Unsupported {
+                name: name.to_owned(),
+                reason,
+            },
+            limits,
+        )
+    }
+
+    /// Borrow the closed descriptor payload.
+    pub const fn kind(&self) -> &ParameterTypeKind {
+        &self.kind
+    }
+
+    /// Return the descriptor's stable numeric type tag.
+    pub const fn tag(&self) -> ParameterTypeTag {
+        match self.kind {
+            ParameterTypeKind::String => ParameterTypeTag::String,
+            ParameterTypeKind::Int => ParameterTypeTag::Int,
+            ParameterTypeKind::Float => ParameterTypeTag::Float,
+            ParameterTypeKind::Bool => ParameterTypeTag::Bool,
+            ParameterTypeKind::Uuid => ParameterTypeTag::Uuid,
+            ParameterTypeKind::Unprocessed => ParameterTypeTag::Unprocessed,
+            ParameterTypeKind::IntRange { .. } => ParameterTypeTag::IntRange,
+            ParameterTypeKind::FloatRange { .. } => ParameterTypeTag::FloatRange,
+            ParameterTypeKind::DateTime { .. } => ParameterTypeTag::DateTime,
+            ParameterTypeKind::Choice { .. } => ParameterTypeTag::Choice,
+            ParameterTypeKind::Path { .. } => ParameterTypeTag::Path,
+            ParameterTypeKind::Tuple { .. } => ParameterTypeTag::Tuple,
+            ParameterTypeKind::Unsupported { reason, .. } => match reason {
+                UnsupportedParameterType::CustomConverter => ParameterTypeTag::Custom,
+                UnsupportedParameterType::FileResource => ParameterTypeTag::ExcludedResource,
+            },
+        }
+    }
+
+    /// The semantic [`ClickValue`] tag produced by this converter.
+    pub const fn value_tag(&self) -> Option<ClickValueTag> {
+        match self.kind {
+            ParameterTypeKind::String
+            | ParameterTypeKind::Choice { .. }
+            | ParameterTypeKind::Path { .. }
+            | ParameterTypeKind::Unprocessed => Some(ClickValueTag::String),
+            ParameterTypeKind::Int | ParameterTypeKind::IntRange { .. } => Some(ClickValueTag::I64),
+            ParameterTypeKind::Float | ParameterTypeKind::FloatRange { .. } => {
+                Some(ClickValueTag::F64)
+            }
+            ParameterTypeKind::Bool => Some(ClickValueTag::Bool),
+            ParameterTypeKind::Uuid => Some(ClickValueTag::Uuid),
+            ParameterTypeKind::DateTime { .. } => Some(ClickValueTag::DateTime),
+            ParameterTypeKind::Tuple { .. } => Some(ClickValueTag::Tuple),
+            ParameterTypeKind::Unsupported { .. } => None,
+        }
+    }
+
+    /// Number of raw values consumed by one converted occurrence.
+    ///
+    /// Unsupported converters have no structured arity contract.
+    pub fn arity(&self) -> Option<u32> {
+        match &self.kind {
+            ParameterTypeKind::Tuple { elements } => u32::try_from(elements.len()).ok(),
+            ParameterTypeKind::Unsupported { .. } => None,
+            _ => Some(1),
+        }
+    }
+
+    /// Revalidate this immutable tree against a possibly tighter budget.
+    pub fn validate(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<(), ParameterTypeDescriptorError> {
+        validate_parameter_type_limits(limits)?;
+
+        let mut budget = ParameterTypeBudget::default();
+        self.validate_inner(limits, 0, &mut budget)
+    }
+
+    fn validate_inner(
+        &self,
+        limits: ParameterTypeLimits,
+        depth: u64,
+        budget: &mut ParameterTypeBudget,
+    ) -> Result<(), ParameterTypeDescriptorError> {
+        check_parameter_limit(ParameterTypeLimit::Depth, depth, limits.max_depth)?;
+        budget.descriptors = budget.descriptors.saturating_add(1);
+        check_parameter_limit(
+            ParameterTypeLimit::Descriptors,
+            budget.descriptors,
+            limits.max_descriptors,
+        )?;
+
+        match &self.kind {
+            ParameterTypeKind::String
+            | ParameterTypeKind::Int
+            | ParameterTypeKind::Float
+            | ParameterTypeKind::Bool
+            | ParameterTypeKind::Uuid
+            | ParameterTypeKind::Unprocessed => {}
+            ParameterTypeKind::IntRange {
+                min,
+                max,
+                min_open,
+                max_open,
+                ..
+            } => validate_int_range(*min, *max, *min_open, *max_open)?,
+            ParameterTypeKind::FloatRange {
+                min,
+                max,
+                min_open,
+                max_open,
+                clamp,
+            } => validate_float_range(*min, *max, *min_open, *max_open, *clamp)?,
+            ParameterTypeKind::DateTime { formats } => {
+                validate_nonempty_collection(formats.len(), ParameterTypeCollection::DateTime)?;
+                add_collection_items(formats.len(), limits, budget)?;
+                validate_datetime_formats(formats)?;
+                for format in formats {
+                    add_string(format, limits, budget)?;
+                }
+            }
+            ParameterTypeKind::Choice {
+                choices,
+                case_sensitive,
+            } => {
+                validate_nonempty_collection(choices.len(), ParameterTypeCollection::Choice)?;
+                add_collection_items(choices.len(), limits, budget)?;
+                validate_choices(choices, *case_sensitive)?;
+                for choice in choices {
+                    add_string(choice, limits, budget)?;
+                }
+            }
+            ParameterTypeKind::Path {
+                file_okay,
+                dir_okay,
+                ..
+            } => {
+                if !file_okay && !dir_okay {
+                    return Err(ParameterTypeDescriptorError::InvalidPathConstraints);
+                }
+            }
+            ParameterTypeKind::Tuple { elements } => {
+                validate_nonempty_collection(elements.len(), ParameterTypeCollection::Tuple)?;
+                add_collection_items(elements.len(), limits, budget)?;
+                for element in elements {
+                    element.validate_inner(limits, depth.saturating_add(1), budget)?;
+                }
+            }
+            ParameterTypeKind::Unsupported { name, .. } => {
+                if name.is_empty() {
+                    return Err(ParameterTypeDescriptorError::EmptyString {
+                        field: ParameterTypeStringField::UnsupportedName,
+                    });
+                }
+                add_string(name, limits, budget)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParameterTypeBudget {
+    descriptors: u64,
+    collection_items: u64,
+    total_string_bytes: u64,
+}
+
+/// A collection field in a type descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParameterTypeCollection {
+    DateTime,
+    Choice,
+    Tuple,
+}
+
+/// A string field in a type descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParameterTypeStringField {
+    DateTimeFormat,
+    Choice,
+    UnsupportedName,
+}
+
+/// Why a canonical parameter type descriptor was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParameterTypeDescriptorError {
+    LimitExceeded {
+        limit: ParameterTypeLimit,
+        actual: u64,
+        maximum: u64,
+    },
+    InvalidLimit {
+        limit: ParameterTypeLimit,
+        value: u64,
+        hard_maximum: u64,
+    },
+    EmptyCollection {
+        collection: ParameterTypeCollection,
+    },
+    EmptyString {
+        field: ParameterTypeStringField,
+    },
+    DuplicateString {
+        field: ParameterTypeStringField,
+        value: String,
+    },
+    InvalidDateTimeFormat {
+        value: String,
+    },
+    InvalidIntRange,
+    InvalidFloatRange,
+    NonFiniteFloatRangeBound,
+    OpenFloatRangeCannotClamp,
+    InvalidPathConstraints,
+}
+
+impl fmt::Display for ParameterTypeDescriptorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LimitExceeded {
+                limit,
+                actual,
+                maximum,
+            } => write!(
+                f,
+                "parameter type {limit:?} limit exceeded: {actual} > {maximum}"
+            ),
+            Self::InvalidLimit {
+                limit,
+                value,
+                hard_maximum,
+            } => write!(
+                f,
+                "invalid parameter type {limit:?} limit: {value}; expected 1..={hard_maximum}"
+            ),
+            Self::EmptyCollection { collection } => {
+                write!(
+                    f,
+                    "parameter type {collection:?} collection must not be empty"
+                )
+            }
+            Self::EmptyString { field } => {
+                write!(f, "parameter type {field:?} must not be empty")
+            }
+            Self::DuplicateString { field, value } => {
+                write!(f, "duplicate parameter type {field:?}: {value:?}")
+            }
+            Self::InvalidDateTimeFormat { value } => {
+                write!(f, "invalid datetime format: {value:?}")
+            }
+            Self::InvalidIntRange => write!(f, "integer range has no representable values"),
+            Self::InvalidFloatRange => write!(f, "float range has no representable values"),
+            Self::NonFiniteFloatRangeBound => {
+                write!(f, "float range bounds must be finite")
+            }
+            Self::OpenFloatRangeCannotClamp => {
+                write!(f, "open float range bounds cannot be clamped")
+            }
+            Self::InvalidPathConstraints => {
+                write!(f, "path type cannot reject both files and directories")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ParameterTypeDescriptorError {}
+
+fn check_parameter_limit(
+    limit: ParameterTypeLimit,
+    actual: u64,
+    maximum: u64,
+) -> Result<(), ParameterTypeDescriptorError> {
+    if actual > maximum {
+        return Err(ParameterTypeDescriptorError::LimitExceeded {
+            limit,
+            actual,
+            maximum,
+        });
+    }
+    Ok(())
+}
+
+fn validate_parameter_type_limits(
+    limits: ParameterTypeLimits,
+) -> Result<(), ParameterTypeDescriptorError> {
+    for (limit, value, hard_maximum) in [
+        (
+            ParameterTypeLimit::Depth,
+            limits.max_depth,
+            ParameterTypeLimits::HARD_MAX_DEPTH,
+        ),
+        (
+            ParameterTypeLimit::Descriptors,
+            limits.max_descriptors,
+            ParameterTypeLimits::HARD_MAX_DESCRIPTORS,
+        ),
+        (
+            ParameterTypeLimit::CollectionItems,
+            limits.max_collection_items,
+            ParameterTypeLimits::HARD_MAX_COLLECTION_ITEMS,
+        ),
+        (
+            ParameterTypeLimit::StringBytes,
+            limits.max_string_bytes,
+            ParameterTypeLimits::HARD_MAX_STRING_BYTES,
+        ),
+        (
+            ParameterTypeLimit::TotalStringBytes,
+            limits.max_total_string_bytes,
+            ParameterTypeLimits::HARD_MAX_TOTAL_STRING_BYTES,
+        ),
+    ] {
+        if value == 0 || value > hard_maximum {
+            return Err(ParameterTypeDescriptorError::InvalidLimit {
+                limit,
+                value,
+                hard_maximum,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn add_collection_items(
+    count: usize,
+    limits: ParameterTypeLimits,
+    budget: &mut ParameterTypeBudget,
+) -> Result<(), ParameterTypeDescriptorError> {
+    let count = u64::try_from(count).unwrap_or(u64::MAX);
+    budget.collection_items = budget.collection_items.saturating_add(count);
+    check_parameter_limit(
+        ParameterTypeLimit::CollectionItems,
+        budget.collection_items,
+        limits.max_collection_items,
+    )
+}
+
+fn add_string(
+    value: &str,
+    limits: ParameterTypeLimits,
+    budget: &mut ParameterTypeBudget,
+) -> Result<(), ParameterTypeDescriptorError> {
+    let bytes = u64::try_from(value.len()).unwrap_or(u64::MAX);
+    check_parameter_limit(
+        ParameterTypeLimit::StringBytes,
+        bytes,
+        limits.max_string_bytes,
+    )?;
+    budget.total_string_bytes = budget.total_string_bytes.saturating_add(bytes);
+    check_parameter_limit(
+        ParameterTypeLimit::TotalStringBytes,
+        budget.total_string_bytes,
+        limits.max_total_string_bytes,
+    )
+}
+
+fn preflight_descriptor_strings(
+    values: &[String],
+    collection: ParameterTypeCollection,
+    limits: ParameterTypeLimits,
+) -> Result<(), ParameterTypeDescriptorError> {
+    let mut budget = ParameterTypeBudget::default();
+    validate_parameter_type_limits(limits)?;
+    check_parameter_limit(ParameterTypeLimit::Depth, 0, limits.max_depth)?;
+    budget.descriptors = 1;
+    check_parameter_limit(
+        ParameterTypeLimit::Descriptors,
+        budget.descriptors,
+        limits.max_descriptors,
+    )?;
+    validate_nonempty_collection(values.len(), collection)?;
+    add_collection_items(values.len(), limits, &mut budget)?;
+    for value in values {
+        add_string(value, limits, &mut budget)?;
+    }
+    Ok(())
+}
+
+fn preflight_descriptor_collection(
+    count: usize,
+    collection: ParameterTypeCollection,
+    limits: ParameterTypeLimits,
+) -> Result<(), ParameterTypeDescriptorError> {
+    let mut budget = ParameterTypeBudget::default();
+    validate_parameter_type_limits(limits)?;
+    check_parameter_limit(ParameterTypeLimit::Depth, 0, limits.max_depth)?;
+    validate_nonempty_collection(count, collection)?;
+    add_collection_items(count, limits, &mut budget)?;
+    let child_count = u64::try_from(count).unwrap_or(u64::MAX);
+    check_parameter_limit(
+        ParameterTypeLimit::Descriptors,
+        1_u64.saturating_add(child_count),
+        limits.max_descriptors,
+    )
+}
+
+fn preflight_unsupported_name(
+    name: &str,
+    limits: ParameterTypeLimits,
+) -> Result<(), ParameterTypeDescriptorError> {
+    let mut budget = ParameterTypeBudget::default();
+    validate_parameter_type_limits(limits)?;
+    check_parameter_limit(ParameterTypeLimit::Depth, 0, limits.max_depth)?;
+    check_parameter_limit(ParameterTypeLimit::Descriptors, 1, limits.max_descriptors)?;
+    if name.is_empty() {
+        return Err(ParameterTypeDescriptorError::EmptyString {
+            field: ParameterTypeStringField::UnsupportedName,
+        });
+    }
+    add_string(name, limits, &mut budget)
+}
+
+fn validate_nonempty_collection(
+    len: usize,
+    collection: ParameterTypeCollection,
+) -> Result<(), ParameterTypeDescriptorError> {
+    if len == 0 {
+        return Err(ParameterTypeDescriptorError::EmptyCollection { collection });
+    }
+    Ok(())
+}
+
+fn validate_datetime_formats(formats: &[String]) -> Result<(), ParameterTypeDescriptorError> {
+    const MAX_FORMATS: usize = 64;
+    if formats.len() > MAX_FORMATS {
+        return Err(ParameterTypeDescriptorError::LimitExceeded {
+            limit: ParameterTypeLimit::CollectionItems,
+            actual: u64::try_from(formats.len()).unwrap_or(u64::MAX),
+            maximum: MAX_FORMATS as u64,
+        });
+    }
+    for (index, format) in formats.iter().enumerate() {
+        if format.is_empty() {
+            return Err(ParameterTypeDescriptorError::EmptyString {
+                field: ParameterTypeStringField::DateTimeFormat,
+            });
+        }
+        if formats[..index].contains(format) {
+            return Err(ParameterTypeDescriptorError::DuplicateString {
+                field: ParameterTypeStringField::DateTimeFormat,
+                value: format.clone(),
+            });
+        }
+        validate_datetime_format(format)?;
+    }
+    Ok(())
+}
+
+fn validate_datetime_format(format: &str) -> Result<(), ParameterTypeDescriptorError> {
+    const YEAR: u16 = 1 << 0;
+    const MONTH: u16 = 1 << 1;
+    const DAY: u16 = 1 << 2;
+    const HOUR: u16 = 1 << 3;
+    const MINUTE: u16 = 1 << 4;
+    const SECOND: u16 = 1 << 5;
+    const FRACTION: u16 = 1 << 6;
+    const OFFSET: u16 = 1 << 7;
+
+    let bytes = format.as_bytes();
+    let mut directives = 0_u16;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        let Some(directive) = bytes.get(index + 1).copied() else {
+            return Err(ParameterTypeDescriptorError::InvalidDateTimeFormat {
+                value: format.to_owned(),
+            });
+        };
+        index += 2;
+        let bit = match directive {
+            b'%' => continue,
+            b'Y' => YEAR,
+            b'm' => MONTH,
+            b'd' => DAY,
+            b'H' => HOUR,
+            b'M' => MINUTE,
+            b'S' => SECOND,
+            b'f' => FRACTION,
+            b'z' => OFFSET,
+            _ => {
+                return Err(ParameterTypeDescriptorError::InvalidDateTimeFormat {
+                    value: format.to_owned(),
+                })
+            }
+        };
+        if directives & bit != 0 {
+            return Err(ParameterTypeDescriptorError::InvalidDateTimeFormat {
+                value: format.to_owned(),
+            });
+        }
+        directives |= bit;
+    }
+
+    let has_date = directives & (YEAR | MONTH | DAY) == YEAR | MONTH | DAY;
+    let time = directives & (HOUR | MINUTE | SECOND);
+    let has_complete_time = time == HOUR | MINUTE | SECOND;
+    let has_no_time = time == 0;
+    let fraction_valid = directives & FRACTION == 0 || directives & SECOND != 0;
+    let offset_valid = directives & OFFSET == 0 || has_complete_time;
+    if !has_date || (!has_complete_time && !has_no_time) || !fraction_valid || !offset_valid {
+        return Err(ParameterTypeDescriptorError::InvalidDateTimeFormat {
+            value: format.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PortableDateTimeToken {
+    Literal(String),
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Fraction,
+    Offset,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PortableDateTimeParts {
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    nanosecond: u32,
+    offset_seconds: Option<i32>,
+}
+
+fn push_datetime_literal(tokens: &mut Vec<PortableDateTimeToken>, literal: &str) {
+    if let Some(PortableDateTimeToken::Literal(previous)) = tokens.last_mut() {
+        previous.push_str(literal);
+    } else {
+        tokens.push(PortableDateTimeToken::Literal(literal.to_owned()));
+    }
+}
+
+fn tokenize_datetime_format(format: &str) -> Option<Vec<PortableDateTimeToken>> {
+    let bytes = format.as_bytes();
+    let mut tokens = Vec::new();
+    let mut literal_start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        if literal_start < index {
+            push_datetime_literal(&mut tokens, &format[literal_start..index]);
+        }
+        let directive = *bytes.get(index + 1)?;
+        index += 2;
+        match directive {
+            b'%' => push_datetime_literal(&mut tokens, "%"),
+            b'Y' => tokens.push(PortableDateTimeToken::Year),
+            b'm' => tokens.push(PortableDateTimeToken::Month),
+            b'd' => tokens.push(PortableDateTimeToken::Day),
+            b'H' => tokens.push(PortableDateTimeToken::Hour),
+            b'M' => tokens.push(PortableDateTimeToken::Minute),
+            b'S' => tokens.push(PortableDateTimeToken::Second),
+            b'f' => tokens.push(PortableDateTimeToken::Fraction),
+            b'z' => tokens.push(PortableDateTimeToken::Offset),
+            _ => return None,
+        }
+        literal_start = index;
+    }
+    if literal_start < format.len() {
+        push_datetime_literal(&mut tokens, &format[literal_start..]);
+    }
+    Some(tokens)
+}
+
+fn parse_fixed_ascii_digits(value: &str, width: usize) -> Option<(u32, &str)> {
+    let bytes = value.as_bytes();
+    let digits = bytes.get(..width)?;
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let number = digits.iter().fold(0_u32, |number, digit| {
+        number * 10 + u32::from(*digit - b'0')
+    });
+    Some((number, &value[width..]))
+}
+
+fn parse_datetime_token_sequence<'a>(
+    tokens: &[PortableDateTimeToken],
+    mut value: &'a str,
+    mut parts: PortableDateTimeParts,
+) -> Option<(&'a str, PortableDateTimeParts)> {
+    for token in tokens {
+        match token {
+            PortableDateTimeToken::Literal(literal) => {
+                value = value.strip_prefix(literal)?;
+            }
+            PortableDateTimeToken::Year
+            | PortableDateTimeToken::Month
+            | PortableDateTimeToken::Day
+            | PortableDateTimeToken::Hour
+            | PortableDateTimeToken::Minute
+            | PortableDateTimeToken::Second => {
+                let width = if matches!(token, PortableDateTimeToken::Year) {
+                    4
+                } else {
+                    2
+                };
+                let (number, remaining) = parse_fixed_ascii_digits(value, width)?;
+                match token {
+                    PortableDateTimeToken::Year => {
+                        parts.year = i32::try_from(number).ok()?;
+                    }
+                    PortableDateTimeToken::Month => parts.month = number,
+                    PortableDateTimeToken::Day => parts.day = number,
+                    PortableDateTimeToken::Hour => parts.hour = number,
+                    PortableDateTimeToken::Minute => parts.minute = number,
+                    PortableDateTimeToken::Second => parts.second = number,
+                    _ => return None,
+                }
+                value = remaining;
+            }
+            PortableDateTimeToken::Fraction => return None,
+            PortableDateTimeToken::Offset => {
+                if let Some(remaining) = value.strip_prefix('Z') {
+                    parts.offset_seconds = Some(0);
+                    value = remaining;
+                    continue;
+                }
+                let sign = match value.as_bytes().first()? {
+                    b'+' => 1,
+                    b'-' => -1,
+                    _ => return None,
+                };
+                let (hour, remaining) = parse_fixed_ascii_digits(&value[1..], 2)?;
+                let remaining = remaining.strip_prefix(':')?;
+                let (minute, remaining) = parse_fixed_ascii_digits(remaining, 2)?;
+                if hour > 23 || minute > 59 {
+                    return None;
+                }
+                parts.offset_seconds = Some(sign * i32::try_from(hour * 3600 + minute * 60).ok()?);
+                value = remaining;
+            }
+        }
+    }
+    Some((value, parts))
+}
+
+fn parse_datetime_tokens(
+    tokens: &[PortableDateTimeToken],
+    value: &str,
+) -> Option<PortableDateTimeParts> {
+    let fraction_index = tokens
+        .iter()
+        .position(|token| matches!(token, PortableDateTimeToken::Fraction));
+    let Some(fraction_index) = fraction_index else {
+        let (remaining, parts) =
+            parse_datetime_token_sequence(tokens, value, PortableDateTimeParts::default())?;
+        return remaining.is_empty().then_some(parts);
+    };
+
+    let (prefix, suffix_with_fraction) = tokens.split_at(fraction_index);
+    let suffix = suffix_with_fraction.get(1..)?;
+    let (value, parts) =
+        parse_datetime_token_sequence(prefix, value, PortableDateTimeParts::default())?;
+    let digit_count = value
+        .as_bytes()
+        .iter()
+        .take(9)
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    for width in 1..=digit_count {
+        let (fraction, remaining) = parse_fixed_ascii_digits(value, width)?;
+        let mut next = parts;
+        next.nanosecond = fraction.checked_mul(10_u32.pow(9 - width as u32))?;
+        if let Some((remaining, parsed)) = parse_datetime_token_sequence(suffix, remaining, next) {
+            if remaining.is_empty() {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn parse_portable_datetime(value: &str, format: &str) -> Option<NaiveDateTime> {
+    let tokens = tokenize_datetime_format(format)?;
+    let parts = parse_datetime_tokens(&tokens, value)?;
+    let date = NaiveDate::from_ymd_opt(parts.year, parts.month, parts.day)?;
+    let local = date.and_hms_nano_opt(parts.hour, parts.minute, parts.second, parts.nanosecond)?;
+    let normalized = match parts.offset_seconds {
+        Some(offset) => local.checked_sub_signed(Duration::seconds(i64::from(offset)))?,
+        None => local,
+    };
+    (0..=9999)
+        .contains(&normalized.year())
+        .then_some(normalized)
+}
+
+fn validate_choices(
+    choices: &[String],
+    case_sensitive: bool,
+) -> Result<(), ParameterTypeDescriptorError> {
+    for (index, choice) in choices.iter().enumerate() {
+        let duplicate = choices[..index].iter().any(|previous| {
+            if case_sensitive {
+                previous == choice
+            } else {
+                previous.to_lowercase() == choice.to_lowercase()
+            }
+        });
+        if duplicate {
+            return Err(ParameterTypeDescriptorError::DuplicateString {
+                field: ParameterTypeStringField::Choice,
+                value: choice.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_int_range(
+    min: Option<i64>,
+    max: Option<i64>,
+    min_open: bool,
+    max_open: bool,
+) -> Result<(), ParameterTypeDescriptorError> {
+    let effective_min = match (min, min_open) {
+        (Some(value), true) => value.checked_add(1),
+        (value, false) => value,
+        (None, true) => None,
+    };
+    let effective_max = match (max, max_open) {
+        (Some(value), true) => value.checked_sub(1),
+        (value, false) => value,
+        (None, true) => None,
+    };
+    if (min.is_some() && effective_min.is_none()) || (max.is_some() && effective_max.is_none()) {
+        return Err(ParameterTypeDescriptorError::InvalidIntRange);
+    }
+    if effective_min
+        .zip(effective_max)
+        .is_some_and(|(min, max)| min > max)
+    {
+        return Err(ParameterTypeDescriptorError::InvalidIntRange);
+    }
+    Ok(())
+}
+
+fn validate_float_range(
+    min: Option<ClickFloat>,
+    max: Option<ClickFloat>,
+    min_open: bool,
+    max_open: bool,
+    clamp: bool,
+) -> Result<(), ParameterTypeDescriptorError> {
+    if min
+        .into_iter()
+        .chain(max)
+        .any(|bound| !bound.get().is_finite())
+    {
+        return Err(ParameterTypeDescriptorError::NonFiniteFloatRangeBound);
+    }
+    if clamp && (min_open || max_open) {
+        return Err(ParameterTypeDescriptorError::OpenFloatRangeCannotClamp);
+    }
+    if min.zip(max).is_some_and(|(min, max)| {
+        min.get() > max.get() || (min.get() == max.get() && (min_open || max_open))
+    }) {
+        return Err(ParameterTypeDescriptorError::InvalidFloatRange);
+    }
+    Ok(())
+}
+
 // =============================================================================
 // TypeConverter Trait
 // =============================================================================
+
+/// Explicit host-independent inputs available during parameter conversion.
+///
+/// This view borrows one invocation's immutable logical cwd and optional
+/// filesystem capability. Converters must not consult ambient process state.
+#[derive(Clone, Copy)]
+pub struct TypeConversionContext<'a> {
+    logical_cwd: &'a LogicalCwd,
+    filesystem: Option<&'a dyn FilesystemHost>,
+    max_path_bytes: u64,
+}
+
+impl<'a> TypeConversionContext<'a> {
+    /// Construct a conversion view from explicit invocation inputs.
+    pub fn new(
+        logical_cwd: &'a LogicalCwd,
+        filesystem: Option<&'a dyn FilesystemHost>,
+        max_path_bytes: u64,
+    ) -> Result<Self, TypeConversionContextError> {
+        if max_path_bytes > InvocationLimits::HARD.path_bytes {
+            return Err(TypeConversionContextError::InvalidPathByteLimit {
+                value: max_path_bytes,
+                hard_maximum: InvocationLimits::HARD.path_bytes,
+            });
+        }
+        Ok(Self {
+            logical_cwd,
+            filesystem,
+            max_path_bytes,
+        })
+    }
+
+    /// The invocation's immutable logical cwd.
+    pub const fn logical_cwd(self) -> &'a LogicalCwd {
+        self.logical_cwd
+    }
+
+    /// Host-independent syntax used for paths and path-list values.
+    pub fn path_flavor(self) -> PathFlavor {
+        self.logical_cwd.flavor()
+    }
+
+    /// The invocation's filesystem capability, when supplied.
+    pub const fn filesystem(self) -> Option<&'a dyn FilesystemHost> {
+        self.filesystem
+    }
+
+    /// Maximum UTF-8 bytes accepted for input and resolved path text.
+    pub const fn max_path_bytes(self) -> u64 {
+        self.max_path_bytes
+    }
+}
+
+/// Invalid explicit conversion inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TypeConversionContextError {
+    /// The path-byte limit exceeds the stable hard ceiling.
+    #[error("invalid path byte limit {value}; expected 0..={hard_maximum}")]
+    InvalidPathByteLimit { value: u64, hard_maximum: u64 },
+}
+
+impl fmt::Debug for TypeConversionContext<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TypeConversionContext")
+            .field("logical_cwd", &self.logical_cwd)
+            .field("path_flavor", &self.logical_cwd.flavor())
+            .field("has_filesystem", &self.filesystem.is_some())
+            .field("max_path_bytes", &self.max_path_bytes)
+            .finish()
+    }
+}
+
+/// A parameter conversion failure with explicit host failures kept structured.
+#[derive(Debug, thiserror::Error)]
+pub enum TypeConversionError {
+    /// User input was not valid for the selected converter.
+    #[error("{0}")]
+    InvalidValue(String),
+    /// An explicit invocation capability failed.
+    #[error(transparent)]
+    Click(#[from] ClickError),
+}
+
+impl TypeConversionError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::InvalidValue(message.into())
+    }
+}
 
 /// Trait for parameter types that convert and validate command-line values.
 ///
@@ -40,6 +1143,55 @@ pub trait TypeConverter: fmt::Debug + Send + Sync {
     ///
     /// Returns an error message if conversion fails.
     fn convert(&self, value: &str) -> Result<Self::Value, String>;
+
+    /// Convert one value using explicit invocation inputs.
+    ///
+    /// Pure converters delegate to [`TypeConverter::convert`]. Effect-aware
+    /// converters override this method and use only the supplied capabilities.
+    fn convert_with_context(
+        &self,
+        value: &str,
+        _context: TypeConversionContext<'_>,
+    ) -> Result<Self::Value, TypeConversionError> {
+        self.convert(value)
+            .map_err(TypeConversionError::InvalidValue)
+    }
+
+    /// Convert one fixed composite occurrence.
+    ///
+    /// Scalar converters accept exactly one token. Composite converters
+    /// override this method and retain the declared token order.
+    fn convert_many(&self, values: &[String]) -> Result<Self::Value, String> {
+        if values.len() != 1 {
+            return Err(format!(
+                "{} consumes one value, but {} were provided",
+                self.name(),
+                values.len()
+            ));
+        }
+        self.convert(&values[0])
+    }
+
+    /// Convert one fixed composite occurrence using explicit invocation inputs.
+    fn convert_many_with_context(
+        &self,
+        values: &[String],
+        context: TypeConversionContext<'_>,
+    ) -> Result<Self::Value, TypeConversionError> {
+        if self.is_composite() {
+            return self
+                .convert_many(values)
+                .map_err(TypeConversionError::InvalidValue);
+        }
+        if values.len() != 1 {
+            return Err(TypeConversionError::invalid(format!(
+                "{} consumes one value, but {} were provided",
+                self.name(),
+                values.len()
+            )));
+        }
+        self.convert_with_context(&values[0], context)
+    }
 
     /// Returns the metavar for this type (used in help text).
     ///
@@ -61,6 +1213,15 @@ pub trait TypeConverter: fmt::Debug + Send + Sync {
         value.split_whitespace().map(|s| s.to_string()).collect()
     }
 
+    /// Split an environment value using explicit invocation inputs.
+    fn split_envvar_value_with_context(
+        &self,
+        value: &str,
+        _context: TypeConversionContext<'_>,
+    ) -> Vec<String> {
+        self.split_envvar_value(value)
+    }
+
     /// Returns shell completion items for the given incomplete value.
     ///
     /// Most types return an empty list; types like `Choice` and `Path`
@@ -80,6 +1241,27 @@ pub trait TypeConverter: fmt::Debug + Send + Sync {
     }
 }
 
+mod structured_type_sealed {
+    pub trait Sealed {}
+}
+
+/// Built-in converter types with an authoritative structured descriptor.
+///
+/// This trait is sealed: application-defined [`TypeConverter`] values use the
+/// explicit custom-converter path and cannot impersonate built-in semantics.
+pub trait StructuredTypeConverter: TypeConverter + structured_type_sealed::Sealed {
+    fn structured_descriptor_with_limits(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError>;
+
+    fn structured_descriptor(
+        &self,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+        self.structured_descriptor_with_limits(ParameterTypeLimits::default())
+    }
+}
+
 /// A shell completion item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionItem {
@@ -90,6 +1272,93 @@ pub struct CompletionItem {
     /// Optional help text for the completion.
     pub help: Option<String>,
 }
+
+/// Stable category for a fallible foreign or Rust completion provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u16)]
+pub enum CompletionProviderErrorCode {
+    FilesystemUnavailable = 1,
+    FilesystemDenied = 2,
+    FilesystemIoError = 3,
+    LimitExceeded = 4,
+    MalformedItem = 5,
+    ProviderFailure = 6,
+    FilesystemReentryDenied = 7,
+    Cancelled = 8,
+    ExecutionLimitExceeded = 9,
+}
+
+/// A closed, owned completion-provider failure.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CompletionProviderError {
+    FilesystemUnavailable,
+    FilesystemDenied { stable_code: u64, message: String },
+    FilesystemIoError { stable_code: u64, message: String },
+    LimitExceeded { actual: u64, maximum: u64 },
+    MalformedItem { message: String },
+    ProviderFailure { stable_code: u64, message: String },
+    FilesystemReentryDenied,
+    Cancelled,
+    ExecutionLimitExceeded { actual: u64, maximum: u64 },
+}
+
+impl CompletionProviderError {
+    pub const fn code(&self) -> CompletionProviderErrorCode {
+        match self {
+            Self::FilesystemUnavailable => CompletionProviderErrorCode::FilesystemUnavailable,
+            Self::FilesystemDenied { .. } => CompletionProviderErrorCode::FilesystemDenied,
+            Self::FilesystemIoError { .. } => CompletionProviderErrorCode::FilesystemIoError,
+            Self::LimitExceeded { .. } => CompletionProviderErrorCode::LimitExceeded,
+            Self::MalformedItem { .. } => CompletionProviderErrorCode::MalformedItem,
+            Self::ProviderFailure { .. } => CompletionProviderErrorCode::ProviderFailure,
+            Self::FilesystemReentryDenied => CompletionProviderErrorCode::FilesystemReentryDenied,
+            Self::Cancelled => CompletionProviderErrorCode::Cancelled,
+            Self::ExecutionLimitExceeded { .. } => {
+                CompletionProviderErrorCode::ExecutionLimitExceeded
+            }
+        }
+    }
+}
+
+impl fmt::Display for CompletionProviderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FilesystemUnavailable => write!(f, "completion filesystem is unavailable"),
+            Self::FilesystemDenied {
+                stable_code,
+                message,
+            } => write!(f, "completion filesystem denied ({stable_code}): {message}"),
+            Self::FilesystemIoError {
+                stable_code,
+                message,
+            } => write!(f, "completion filesystem error ({stable_code}): {message}"),
+            Self::LimitExceeded { actual, maximum } => write!(
+                f,
+                "completion provider limit exceeded: {actual} > {maximum}"
+            ),
+            Self::MalformedItem { message } => {
+                write!(
+                    f,
+                    "completion provider returned a malformed item: {message}"
+                )
+            }
+            Self::ProviderFailure {
+                stable_code,
+                message,
+            } => write!(f, "completion provider failed ({stable_code}): {message}"),
+            Self::FilesystemReentryDenied => {
+                write!(f, "recursive completion filesystem access was denied")
+            }
+            Self::Cancelled => write!(f, "completion was cancelled"),
+            Self::ExecutionLimitExceeded { actual, maximum } => write!(
+                f,
+                "completion execution limit exceeded: {actual} > {maximum}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CompletionProviderError {}
 
 impl CompletionItem {
     /// Create a new completion item with the given value.
@@ -162,8 +1431,7 @@ impl TypeConverter for IntType {
     }
 
     fn convert(&self, value: &str) -> Result<Self::Value, String> {
-        value
-            .trim()
+        trim_ascii_edge_whitespace(value)
             .parse::<i64>()
             .map_err(|_| format!("'{}' is not a valid integer.", value))
     }
@@ -192,10 +1460,8 @@ impl TypeConverter for FloatType {
     }
 
     fn convert(&self, value: &str) -> Result<Self::Value, String> {
-        value
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| format!("'{}' is not a valid float.", value))
+        parse_click_float(trim_ascii_edge_whitespace(value))
+            .ok_or_else(|| format!("'{}' is not a valid float.", value))
     }
 
     fn get_metavar(&self) -> Option<String> {
@@ -221,7 +1487,10 @@ pub struct BoolType;
 impl BoolType {
     /// Convert a string to a boolean, returning None if not recognized.
     pub fn str_to_bool(value: &str) -> Option<bool> {
-        match value.trim().to_lowercase().as_str() {
+        match trim_ascii_edge_whitespace(value)
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "1" | "true" | "yes" | "on" | "t" | "y" => Some(true),
             "0" | "false" | "no" | "off" | "f" | "n" | "" => Some(false),
             _ => None,
@@ -275,7 +1544,8 @@ impl TypeConverter for UuidType {
     }
 
     fn convert(&self, value: &str) -> Result<Self::Value, String> {
-        Uuid::parse_str(value.trim()).map_err(|_| format!("'{}' is not a valid UUID", value))
+        Uuid::parse_str(trim_ascii_edge_whitespace(value))
+            .map_err(|_| format!("'{}' is not a valid UUID", value))
     }
 
     fn get_metavar(&self) -> Option<String> {
@@ -447,8 +1717,7 @@ impl TypeConverter for IntRange {
     }
 
     fn convert(&self, value: &str) -> Result<Self::Value, String> {
-        let parsed: i64 = value
-            .trim()
+        let parsed: i64 = trim_ascii_edge_whitespace(value)
             .parse()
             .map_err(|_| format!("'{}' is not a valid integer range.", value))?;
 
@@ -617,10 +1886,21 @@ impl TypeConverter for FloatRange {
     }
 
     fn convert(&self, value: &str) -> Result<Self::Value, String> {
-        let parsed: f64 = value
-            .trim()
-            .parse()
-            .map_err(|_| format!("'{}' is not a valid float range.", value))?;
+        validate_float_range(
+            self.min.map(ClickFloat::new),
+            self.max.map(ClickFloat::new),
+            self.min_open,
+            self.max_open,
+            self.clamp,
+        )
+        .map_err(|error| format!("invalid FLOAT RANGE configuration: {error}"))?;
+
+        let parsed = parse_click_float(trim_ascii_edge_whitespace(value))
+            .ok_or_else(|| format!("'{}' is not a valid float range.", value))?;
+
+        if parsed.is_nan() {
+            return Err(format!("'{}' is not a valid float range.", value));
+        }
 
         // Check if value is below minimum
         let lt_min = self.min.is_some_and(|min| {
@@ -694,10 +1974,13 @@ impl DateTimeType {
     pub const DEFAULT_FORMATS: &'static [&'static str] = &[
         "%Y-%m-%d",
         "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S.%f",
         "%Y-%m-%dT%H:%M:%S%z",
-        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%dT%H:%M:%S.%f%z",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S.%f",
+        "%Y-%m-%d %H:%M:%S%z",
+        "%Y-%m-%d %H:%M:%S.%f%z",
     ];
 
     /// Create a new datetime type with default formats.
@@ -726,21 +2009,14 @@ impl TypeConverter for DateTimeType {
     }
 
     fn convert(&self, value: &str) -> Result<Self::Value, String> {
-        let value = value.trim();
+        let value = trim_ascii_edge_whitespace(value);
 
-        // Try each format in order
+        // Try each validated portable format in declaration order.
         for format in &self.formats {
-            // Try parsing as NaiveDateTime first
-            if let Ok(dt) = NaiveDateTime::parse_from_str(value, format) {
-                return Ok(dt);
-            }
-            // Try parsing as NaiveDate (date only formats)
-            if let Ok(date) = NaiveDate::parse_from_str(value, format) {
-                return Ok(date.and_hms_opt(0, 0, 0).unwrap());
-            }
-            // Try parsing as DateTime<Utc> (for timezone-aware formats)
-            if let Ok(dt) = ChronoDateTime::parse_from_str(value, format) {
-                return Ok(dt.with_timezone(&Utc).naive_utc());
+            if validate_datetime_format(format).is_ok() {
+                if let Some(datetime) = parse_portable_datetime(value, format) {
+                    return Ok(datetime);
+                }
             }
         }
 
@@ -952,15 +2228,236 @@ impl PathType {
         self
     }
 
-    /// Get the type name based on configuration.
-    fn type_name(&self) -> &str {
-        if self.file_okay && !self.dir_okay {
-            "File"
-        } else if self.dir_okay && !self.file_okay {
-            "Directory"
-        } else {
-            "Path"
+    fn requires_filesystem_host(&self) -> bool {
+        self.exists
+            || !self.file_okay
+            || !self.dir_okay
+            || self.readable
+            || self.writable
+            || self.executable
+            || self.resolve_path
+    }
+
+    fn convert_explicit(
+        &self,
+        value: &str,
+        context: TypeConversionContext<'_>,
+    ) -> Result<PathBuf, TypeConversionError> {
+        if !self.file_okay && !self.dir_okay {
+            return Err(TypeConversionError::invalid(
+                "No path is valid (file_okay=false and dir_okay=false)",
+            ));
         }
+        enforce_path_input_limit(value, context.max_path_bytes())?;
+        if value == "-" {
+            if self.file_okay && self.allow_dash {
+                return Ok(PathBuf::from("-"));
+            }
+            return Err(TypeConversionError::invalid("'-' is not allowed"));
+        }
+
+        let path = context
+            .logical_cwd()
+            .resolve(value)
+            .map_err(|error| TypeConversionError::invalid(error.to_string()))?;
+        enforce_path_input_limit(path.display_path(), context.max_path_bytes())?;
+        enforce_path_input_limit(path.absolute_path(), context.max_path_bytes())?;
+        if !self.requires_filesystem_host() {
+            return Ok(PathBuf::from(path.display_path()));
+        }
+
+        let filesystem = context
+            .filesystem()
+            .ok_or(ClickError::UnsupportedHostOperation {
+                family: "Filesystem",
+                operation: "stat",
+            })?;
+        let metadata = match filesystem.stat(path.absolute_path()) {
+            Ok(metadata) => Some(metadata),
+            Err(FilesystemHostError::NotFound) if !self.exists => None,
+            Err(error) => return Err(format_filesystem_error("stat", path.absolute_path(), error)),
+        };
+
+        if let Some(metadata) = metadata.as_ref() {
+            if matches!(metadata.kind, FileKind::Symlink | FileKind::Unknown) {
+                return Err(ClickError::HostProtocolError {
+                    family: "Filesystem",
+                    operation: "stat",
+                    violation: "stat returned a kind reserved for directory enumeration",
+                }
+                .into());
+            }
+            match metadata.kind {
+                FileKind::File if !self.file_okay => {
+                    return Err(TypeConversionError::invalid(format!(
+                        "path {:?} is a file",
+                        value
+                    )));
+                }
+                FileKind::Directory if !self.dir_okay => {
+                    return Err(TypeConversionError::invalid(format!(
+                        "path {:?} is a directory",
+                        value
+                    )));
+                }
+                FileKind::Other if !self.file_okay || !self.dir_okay => {
+                    return Err(TypeConversionError::invalid(format!(
+                        "path {:?} is neither an allowed file nor directory",
+                        value
+                    )));
+                }
+                _ => {}
+            }
+            if self.readable && !metadata.readable {
+                return Err(TypeConversionError::invalid(format!(
+                    "path {:?} is not readable",
+                    value
+                )));
+            }
+            if self.writable && !metadata.writable {
+                return Err(TypeConversionError::invalid(format!(
+                    "path {:?} is not writable",
+                    value
+                )));
+            }
+            if self.executable && !metadata.executable {
+                return Err(TypeConversionError::invalid(format!(
+                    "path {:?} is not executable",
+                    value
+                )));
+            }
+        }
+
+        if !self.resolve_path {
+            return Ok(PathBuf::from(path.display_path()));
+        }
+        if metadata.is_none() {
+            return Ok(PathBuf::from(path.absolute_path()));
+        }
+
+        let canonical = filesystem
+            .canonicalize(path.absolute_path())
+            .map_err(|error| {
+                format_filesystem_error("canonicalize", path.absolute_path(), error)
+            })?;
+        let canonical_bytes = u64::try_from(canonical.len()).unwrap_or(u64::MAX);
+        if canonical_bytes > context.max_path_bytes() {
+            return Err(ClickError::HostResponseLimitExceeded {
+                family: "Filesystem",
+                operation: "canonicalize",
+                actual: canonical_bytes,
+                maximum: context.max_path_bytes(),
+                message: "canonical path byte limit exceeded".to_string(),
+            }
+            .into());
+        }
+        let validated =
+            LogicalCwd::new(canonical.as_str(), context.path_flavor()).map_err(|_| {
+                ClickError::HostProtocolError {
+                    family: "Filesystem",
+                    operation: "canonicalize",
+                    violation: "response path is not valid absolute text for the requested flavor",
+                }
+            })?;
+        if validated.as_str() != canonical {
+            return Err(ClickError::HostProtocolError {
+                family: "Filesystem",
+                operation: "canonicalize",
+                violation: "response path is not normalized",
+            }
+            .into());
+        }
+        Ok(PathBuf::from(canonical))
+    }
+}
+
+fn enforce_path_input_limit(path: &str, maximum: u64) -> Result<(), TypeConversionError> {
+    let actual = u64::try_from(path.len()).unwrap_or(u64::MAX);
+    if actual > maximum {
+        return Err(TypeConversionError::invalid(format!(
+            "path byte limit exceeded: {actual} > {maximum}",
+        )));
+    }
+    Ok(())
+}
+
+fn format_filesystem_error(
+    operation: &'static str,
+    logical_path: &str,
+    error: FilesystemHostError,
+) -> TypeConversionError {
+    match error {
+        FilesystemHostError::NotFound => {
+            TypeConversionError::invalid(format!("path {logical_path:?} does not exist"))
+        }
+        FilesystemHostError::NotDirectory => ClickError::HostProtocolError {
+            family: "Filesystem",
+            operation,
+            violation: "operation returned a NotDirectory result that it does not define",
+        }
+        .into(),
+        FilesystemHostError::Denied {
+            stable_code,
+            message,
+        } => ClickError::HostDenied {
+            family: "Filesystem",
+            operation,
+            stable_code,
+            message,
+        }
+        .into(),
+        FilesystemHostError::IoError {
+            stable_code,
+            message,
+        } => ClickError::HostIoError {
+            family: "Filesystem",
+            operation,
+            stable_code,
+            message,
+        }
+        .into(),
+        FilesystemHostError::ProtocolError { violation } => ClickError::HostProtocolError {
+            family: "Filesystem",
+            operation,
+            violation,
+        }
+        .into(),
+        FilesystemHostError::ResponseLimitExceeded { actual, maximum } => {
+            ClickError::HostResponseLimitExceeded {
+                family: "Filesystem",
+                operation,
+                actual,
+                maximum,
+                message: "filesystem host response exceeded its bounded result limit".to_string(),
+            }
+            .into()
+        }
+        FilesystemHostError::AdapterPanicked => ClickError::InternalPanic {
+            message: format!("filesystem host adapter panicked during {operation}"),
+        }
+        .into(),
+        FilesystemHostError::ReentryDenied => ClickError::ReentryDenied {
+            callback_family: filesystem_callback_family(operation),
+        }
+        .into(),
+        FilesystemHostError::Cancelled { stage } => ClickError::Cancelled { stage }.into(),
+        FilesystemHostError::ExecutionLimitExceeded { actual, maximum } => {
+            ClickError::ExecutionLimitExceeded {
+                name: "host_calls",
+                actual,
+                maximum,
+            }
+            .into()
+        }
+    }
+}
+
+fn filesystem_callback_family(operation: &str) -> CallbackFamily {
+    match operation {
+        "stat" => CallbackFamily::HostStat,
+        "canonicalize" => CallbackFamily::HostCanonicalize,
+        "read_dir" => CallbackFamily::HostReadDir,
+        _ => CallbackFamily::HostStat,
     }
 }
 
@@ -991,70 +2488,41 @@ impl TypeConverter for PathType {
             return Err("'-' is not allowed".to_string());
         }
 
-        let path = if self.resolve_path {
-            match std::fs::canonicalize(value) {
-                Ok(p) => p,
-                Err(_) if !self.exists => {
-                    // Path doesn't exist, but resolve_path still means make absolute
-                    // Use current dir + relative path
-                    std::env::current_dir()
-                        .map(|cwd| cwd.join(value))
-                        .unwrap_or_else(|_| PathBuf::from(value))
-                }
-                Err(_) => return Err(format!("{} '{}' does not exist", self.type_name(), value)),
-            }
-        } else {
-            PathBuf::from(value)
-        };
-
-        // Check existence
-        if self.exists && !path.exists() {
-            return Err(format!("{} '{}' does not exist", self.type_name(), value));
+        if self.requires_filesystem_host() {
+            return Err(
+                "path checks and resolution require an explicit FilesystemHost; ambient filesystem access is disabled"
+                    .to_string(),
+            );
         }
 
-        // Only perform these checks if the path exists
-        if path.exists() {
-            let metadata = std::fs::metadata(&path)
-                .map_err(|e| format!("Cannot access '{}': {}", value, e))?;
+        Ok(PathBuf::from(value))
+    }
 
-            // Check file/directory constraints
-            if !self.file_okay && metadata.is_file() {
-                return Err(format!("{} '{}' is a file", self.type_name(), value));
-            }
-            if !self.dir_okay && metadata.is_dir() {
-                return Err(format!("{} '{}' is a directory", self.type_name(), value));
-            }
-
-            // Check permissions (Unix-specific checks, simplified for cross-platform)
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = metadata.permissions();
-                let mode = perms.mode();
-
-                if self.readable && (mode & 0o444) == 0 {
-                    return Err(format!("{} '{}' is not readable", self.type_name(), value));
-                }
-                if self.writable && (mode & 0o222) == 0 {
-                    return Err(format!("{} '{}' is not writable", self.type_name(), value));
-                }
-                if self.executable && (mode & 0o111) == 0 {
-                    return Err(format!(
-                        "{} '{}' is not executable",
-                        self.type_name(),
-                        value
-                    ));
-                }
-            }
-        }
-
-        Ok(path)
+    fn convert_with_context(
+        &self,
+        value: &str,
+        context: TypeConversionContext<'_>,
+    ) -> Result<Self::Value, TypeConversionError> {
+        self.convert_explicit(value, context)
     }
 
     fn split_envvar_value(&self, value: &str) -> Vec<String> {
-        // Use OS-specific path list separator (: on Unix, ; on Windows)
-        std::env::split_paths(value)
-            .map(|p| p.to_string_lossy().into_owned())
+        // Splitting requires the invocation's explicit path flavor. Preserve
+        // the value until a capability-aware conversion interface is present.
+        vec![value.to_string()]
+    }
+
+    fn split_envvar_value_with_context(
+        &self,
+        value: &str,
+        context: TypeConversionContext<'_>,
+    ) -> Vec<String> {
+        value
+            .split(match context.path_flavor() {
+                PathFlavor::Posix => ':',
+                PathFlavor::Windows => ';',
+            })
+            .map(str::to_owned)
             .collect()
     }
 
@@ -1214,14 +2682,17 @@ impl LazyFile {
             // For atomic writes, create a temp file in the same directory
             let parent = self.path.parent().unwrap_or(StdPath::new("."));
             let counter = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-            let temp_name = format!(
-                ".{}.tmp.{}",
-                self.path
-                    .file_name()
-                    .map(|n| n.to_string_lossy())
-                    .unwrap_or_default(),
-                counter
-            );
+            let file_name = self
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "atomic file path must have a UTF-8 file name",
+                    )
+                })?;
+            let temp_name = format!(".{file_name}.tmp.{counter}");
             let temp_path = parent.join(&temp_name);
             let file = StdFile::create(&temp_path)?;
             self.temp_path = Some(temp_path);
@@ -1313,10 +2784,10 @@ impl Write for LazyFile {
     }
 }
 
-/// A parameter type for files.
+/// A Rust-only file descriptor that is excluded from structured conversion.
 ///
-/// Unlike `PathType`, this opens the file and returns a handle.
-/// The special value "-" indicates stdin (for reading) or stdout (for writing).
+/// Opening files, stdin, or stdout requires an explicit host capability. The
+/// context-free [`TypeConverter`] entry point therefore rejects every value.
 #[derive(Debug, Clone)]
 pub struct FileType {
     /// The mode to open the file in.
@@ -1360,18 +2831,6 @@ impl FileType {
         self.atomic = atomic;
         self
     }
-
-    /// Determine if the file should be opened lazily.
-    fn resolve_lazy(&self, path: &str) -> bool {
-        if let Some(lazy) = self.lazy {
-            return lazy;
-        }
-        // Default: non-lazy for stdin/stdout and reading, lazy for writing
-        if path == "-" {
-            return false;
-        }
-        matches!(self.mode, FileMode::Write | FileMode::Append)
-    }
 }
 
 impl TypeConverter for FileType {
@@ -1381,48 +2840,17 @@ impl TypeConverter for FileType {
         "FILENAME"
     }
 
-    fn convert(&self, value: &str) -> Result<Self::Value, String> {
-        // Handle stdin/stdout via "-"
-        if value == "-" {
-            // ReadWrite mode is not supported for stdin/stdout
-            if matches!(self.mode, FileMode::ReadWrite) {
-                return Err("'-' (stdin/stdout) cannot be used with read+write mode".to_string());
-            }
-            let lazy_file = if self.mode.is_read() {
-                LazyFile::stdin()
-            } else {
-                LazyFile::stdout()
-            };
-            return Ok(lazy_file);
-        }
-
-        let path = PathBuf::from(value);
-
-        // Validate for read mode (file must exist)
-        if self.mode.is_read() && !self.resolve_lazy(value) && !path.exists() {
-            return Err(format!("'{}': No such file or directory", value));
-        }
-
-        let mut lazy_file = LazyFile::new(path, self.mode);
-        if self.atomic {
-            lazy_file = lazy_file.atomic(true);
-        }
-
-        // If not lazy, open immediately to catch errors
-        if !self.resolve_lazy(value) {
-            lazy_file
-                .open()
-                .map_err(|e| format!("'{}': {}", value, e))?;
-        }
-
-        Ok(lazy_file)
+    fn convert(&self, _value: &str) -> Result<Self::Value, String> {
+        Err(
+            "FileType requires an explicit resource/filesystem host and is excluded from structured conversion"
+                .to_string(),
+        )
     }
 
     fn split_envvar_value(&self, value: &str) -> Vec<String> {
-        // Use OS-specific path list separator (: on Unix, ; on Windows)
-        std::env::split_paths(value)
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect()
+        // Splitting requires the invocation's explicit path flavor. Preserve
+        // the value until a capability-aware resource interface is present.
+        vec![value.to_string()]
     }
 
     fn shell_complete(&self, incomplete: &str) -> Vec<CompletionItem> {
@@ -1447,49 +2875,101 @@ pub struct TupleType {
     types: Vec<TupleElementType>,
 }
 
-/// An element type within a tuple (erased to String for simplicity).
-#[derive(Debug, Clone)]
-enum TupleElementType {
-    String,
-    Int,
-    Float,
-    Bool,
+/// Closed element type and stable tuple-element wire ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u16)]
+pub enum TupleElementType {
+    String = 1,
+    Int = 2,
+    Float = 3,
+    Bool = 4,
+}
+
+/// Invalid tuple type construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TupleTypeError {
+    Empty,
+    UnknownSpecifier { index: u64, value: String },
+}
+
+impl fmt::Display for TupleTypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "tuple type must contain at least one element"),
+            Self::UnknownSpecifier { index, value } => {
+                write!(f, "unknown tuple type at index {index}: {value:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TupleTypeError {}
+
+impl TryFrom<&str> for TupleElementType {
+    type Error = TupleTypeError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value.to_ascii_lowercase().as_str() {
+            "string" | "str" | "text" => Ok(Self::String),
+            "int" | "integer" => Ok(Self::Int),
+            "float" => Ok(Self::Float),
+            "bool" | "boolean" => Ok(Self::Bool),
+            _ => Err(TupleTypeError::UnknownSpecifier {
+                index: 0,
+                value: value.to_owned(),
+            }),
+        }
+    }
 }
 
 impl TupleType {
     /// Create a new tuple type from a list of type specifiers.
     ///
     /// Each specifier should be one of: "string", "int", "float", "bool"
-    pub fn new<I, S>(types: I) -> Self
+    pub fn new<I, S>(types: I) -> Result<Self, TupleTypeError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
         let types = types
             .into_iter()
-            .map(|s| match s.as_ref().to_lowercase().as_str() {
-                "string" | "str" | "text" => TupleElementType::String,
-                "int" | "integer" => TupleElementType::Int,
-                "float" => TupleElementType::Float,
-                "bool" | "boolean" => TupleElementType::Bool,
-                _ => TupleElementType::String,
+            .enumerate()
+            .map(|(index, specifier)| {
+                TupleElementType::try_from(specifier.as_ref()).map_err(|error| match error {
+                    TupleTypeError::UnknownSpecifier { value, .. } => {
+                        TupleTypeError::UnknownSpecifier {
+                            index: u64::try_from(index).unwrap_or(u64::MAX),
+                            value,
+                        }
+                    }
+                    TupleTypeError::Empty => TupleTypeError::Empty,
+                })
             })
-            .collect();
-        Self { types }
+            .collect::<Result<Vec<_>, _>>()?;
+        if types.is_empty() {
+            return Err(TupleTypeError::Empty);
+        }
+        Ok(Self { types })
     }
 
     /// Create a tuple of strings.
-    pub fn strings(count: usize) -> Self {
-        Self {
-            types: vec![TupleElementType::String; count],
+    pub fn strings(count: usize) -> Result<Self, TupleTypeError> {
+        if count == 0 {
+            return Err(TupleTypeError::Empty);
         }
+        Ok(Self {
+            types: vec![TupleElementType::String; count],
+        })
     }
 
     /// Create a tuple of integers.
-    pub fn ints(count: usize) -> Self {
-        Self {
-            types: vec![TupleElementType::Int; count],
+    pub fn ints(count: usize) -> Result<Self, TupleTypeError> {
+        if count == 0 {
+            return Err(TupleTypeError::Empty);
         }
+        Ok(Self {
+            types: vec![TupleElementType::Int; count],
+        })
     }
 }
 
@@ -1552,18 +3032,8 @@ impl TupleType {
 
         match element_type {
             TupleElementType::String => Ok(TupleValue::String(value.to_string())),
-            TupleElementType::Int => {
-                let i: i64 = value
-                    .parse()
-                    .map_err(|_| format!("'{}' is not a valid integer", value))?;
-                Ok(TupleValue::Int(i))
-            }
-            TupleElementType::Float => {
-                let f: f64 = value
-                    .parse()
-                    .map_err(|_| format!("'{}' is not a valid float", value))?;
-                Ok(TupleValue::Float(f))
-            }
+            TupleElementType::Int => INT.convert(value).map(TupleValue::Int),
+            TupleElementType::Float => FLOAT.convert(value).map(TupleValue::Float),
             TupleElementType::Bool => {
                 let b = BoolType::str_to_bool(value)
                     .ok_or_else(|| format!("'{}' is not a valid boolean", value))?;
@@ -1609,6 +3079,11 @@ impl TypeConverter for TupleType {
         self.convert_values(&parts)
     }
 
+    fn convert_many(&self, values: &[String]) -> Result<Self::Value, String> {
+        let values = values.iter().map(String::as_str).collect::<Vec<_>>();
+        self.convert_values(&values)
+    }
+
     fn get_metavar(&self) -> Option<String> {
         let names: Vec<&str> = self
             .types
@@ -1629,6 +3104,218 @@ impl TypeConverter for TupleType {
 
     fn arity(&self) -> usize {
         self.types.len()
+    }
+}
+
+macro_rules! structured_scalar_converter {
+    ($($type:ty => $kind:expr),+ $(,)?) => {
+        $(
+            impl structured_type_sealed::Sealed for $type {}
+
+            impl StructuredTypeConverter for $type {
+                fn structured_descriptor_with_limits(
+                    &self,
+                    limits: ParameterTypeLimits,
+                ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+                    ParameterTypeDescriptor::try_new_with_limits($kind, limits)
+                }
+            }
+        )+
+    };
+}
+
+structured_scalar_converter!(
+    StringType => ParameterTypeKind::String,
+    IntType => ParameterTypeKind::Int,
+    FloatType => ParameterTypeKind::Float,
+    BoolType => ParameterTypeKind::Bool,
+    UuidType => ParameterTypeKind::Uuid,
+    UnprocessedType => ParameterTypeKind::Unprocessed,
+);
+
+impl structured_type_sealed::Sealed for IntRange {}
+
+impl StructuredTypeConverter for IntRange {
+    fn structured_descriptor_with_limits(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+        ParameterTypeDescriptor::try_new_with_limits(
+            ParameterTypeKind::IntRange {
+                min: self.min,
+                max: self.max,
+                min_open: self.min_open,
+                max_open: self.max_open,
+                clamp: self.clamp,
+            },
+            limits,
+        )
+    }
+}
+
+impl structured_type_sealed::Sealed for FloatRange {}
+
+impl StructuredTypeConverter for FloatRange {
+    fn structured_descriptor_with_limits(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+        ParameterTypeDescriptor::try_new_with_limits(
+            ParameterTypeKind::FloatRange {
+                min: self.min.map(ClickFloat::new),
+                max: self.max.map(ClickFloat::new),
+                min_open: self.min_open,
+                max_open: self.max_open,
+                clamp: self.clamp,
+            },
+            limits,
+        )
+    }
+}
+
+impl structured_type_sealed::Sealed for PathType {}
+
+impl StructuredTypeConverter for PathType {
+    fn structured_descriptor_with_limits(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+        ParameterTypeDescriptor::try_new_with_limits(
+            ParameterTypeKind::Path {
+                exists: self.exists,
+                file_okay: self.file_okay,
+                dir_okay: self.dir_okay,
+                readable: self.readable,
+                writable: self.writable,
+                executable: self.executable,
+                resolve_path: self.resolve_path,
+                allow_dash: self.allow_dash,
+            },
+            limits,
+        )
+    }
+}
+
+impl structured_type_sealed::Sealed for DateTimeType {}
+
+impl StructuredTypeConverter for DateTimeType {
+    fn structured_descriptor_with_limits(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+        preflight_descriptor_strings(&self.formats, ParameterTypeCollection::DateTime, limits)?;
+        validate_datetime_formats(&self.formats)?;
+        ParameterTypeDescriptor::try_new_with_limits(
+            ParameterTypeKind::DateTime {
+                formats: self.formats.clone(),
+            },
+            limits,
+        )
+    }
+}
+
+impl structured_type_sealed::Sealed for Choice {}
+
+impl StructuredTypeConverter for Choice {
+    fn structured_descriptor_with_limits(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+        preflight_descriptor_strings(&self.choices, ParameterTypeCollection::Choice, limits)?;
+        validate_choices(&self.choices, self.case_sensitive)?;
+        ParameterTypeDescriptor::try_new_with_limits(
+            ParameterTypeKind::Choice {
+                choices: self.choices.clone(),
+                case_sensitive: self.case_sensitive,
+            },
+            limits,
+        )
+    }
+}
+
+impl structured_type_sealed::Sealed for FileType {}
+
+impl StructuredTypeConverter for FileType {
+    fn structured_descriptor_with_limits(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+        ParameterTypeDescriptor::try_unsupported_with_limits(
+            self.name(),
+            UnsupportedParameterType::FileResource,
+            limits,
+        )
+    }
+}
+
+impl structured_type_sealed::Sealed for TupleType {}
+
+impl StructuredTypeConverter for TupleType {
+    fn structured_descriptor_with_limits(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+        preflight_descriptor_collection(self.types.len(), ParameterTypeCollection::Tuple, limits)?;
+        let elements = self
+            .types
+            .iter()
+            .map(|element| {
+                let kind = match element {
+                    TupleElementType::String => ParameterTypeKind::String,
+                    TupleElementType::Int => ParameterTypeKind::Int,
+                    TupleElementType::Float => ParameterTypeKind::Float,
+                    TupleElementType::Bool => ParameterTypeKind::Bool,
+                };
+                ParameterTypeDescriptor::try_new(kind)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        ParameterTypeDescriptor::try_new_with_limits(ParameterTypeKind::Tuple { elements }, limits)
+    }
+}
+
+impl IntoClickValue for Uuid {
+    fn into_click_value(self) -> Result<ClickValue, String> {
+        Ok(ClickValue::Uuid(*self.as_bytes()))
+    }
+}
+
+impl IntoClickValue for NaiveDateTime {
+    fn into_click_value(self) -> Result<ClickValue, String> {
+        let utc = self.and_utc();
+        ClickDateTime::new(utc.timestamp(), utc.timestamp_subsec_nanos())
+            .map(ClickValue::DateTime)
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl IntoClickValue for PathBuf {
+    fn into_click_value(self) -> Result<ClickValue, String> {
+        self.into_os_string()
+            .into_string()
+            .map(ClickValue::String)
+            .map_err(|_| "path cannot be represented as UTF-8".to_string())
+    }
+}
+
+impl IntoClickValue for LazyFile {
+    fn into_click_value(self) -> Result<ClickValue, String> {
+        drop(self);
+        Err("FileType produces a Rust-only resource and is not a ClickValue".to_string())
+    }
+}
+
+impl IntoClickValue for Vec<TupleValue> {
+    fn into_click_value(self) -> Result<ClickValue, String> {
+        Ok(ClickValue::Tuple(
+            self.into_iter()
+                .map(|value| match value {
+                    TupleValue::String(value) => ClickValue::String(value),
+                    TupleValue::Int(value) => ClickValue::I64(value),
+                    TupleValue::Float(value) => ClickValue::f64(value),
+                    TupleValue::Bool(value) => ClickValue::Bool(value),
+                })
+                .collect(),
+        ))
     }
 }
 
@@ -1658,7 +3345,7 @@ mod tests {
 
     #[test]
     fn test_float_type() {
-        assert_eq!(FLOAT.convert("3.14").unwrap(), 3.14);
+        assert_eq!(FLOAT.convert("2.75").unwrap(), 2.75);
         assert_eq!(FLOAT.convert("-2.5").unwrap(), -2.5);
         assert_eq!(FLOAT.convert("42").unwrap(), 42.0);
         assert!(FLOAT.convert("not a number").is_err());
@@ -1770,15 +3457,54 @@ mod tests {
 
     #[test]
     fn test_path_type() {
-        let path = PathType::new();
-        // Basic path conversion (doesn't require existence by default)
+        let path = PathType::new().readable(false);
+        // Pure conversion preserves text and does not resolve against ambient cwd.
         let result = path.convert("/some/path").unwrap();
         assert_eq!(result, PathBuf::from("/some/path"));
+
+        let relative = path.convert("relative/../value").unwrap();
+        assert_eq!(relative, PathBuf::from("relative/../value"));
+    }
+
+    #[test]
+    fn test_path_effects_require_explicit_host() {
+        let configurations = [
+            PathType::new().exists(true),
+            PathType::new().file_okay(false),
+            PathType::new().dir_okay(false),
+            PathType::new().readable(true),
+            PathType::new().writable(true),
+            PathType::new().executable(true),
+            PathType::new().resolve_path(true),
+        ];
+        for path in configurations {
+            let error = path.convert(".").unwrap_err();
+            assert!(error.contains("explicit FilesystemHost"));
+        }
+
+        let path = PathType::new();
+        assert_eq!(
+            path.split_envvar_value("first:second"),
+            vec!["first:second"]
+        );
+    }
+
+    #[test]
+    fn test_file_type_rejects_context_free_conversion() {
+        let file_type = FileType::new();
+        for value in ["-", "relative.txt", "/absolute.txt"] {
+            let error = file_type.convert(value).unwrap_err();
+            assert!(error.contains("explicit resource/filesystem host"));
+        }
+        assert_eq!(
+            file_type.split_envvar_value("first:second"),
+            vec!["first:second"]
+        );
     }
 
     #[test]
     fn test_tuple_type() {
-        let tuple = TupleType::new(["string", "int", "bool"]);
+        let tuple = TupleType::new(["string", "int", "bool"]).unwrap();
         let result = tuple.convert("hello 42 true").unwrap();
         assert_eq!(result.len(), 3);
         assert_eq!(result[0].as_string(), Some("hello"));
@@ -1788,7 +3514,7 @@ mod tests {
 
     #[test]
     fn test_tuple_type_wrong_count() {
-        let tuple = TupleType::new(["string", "int"]);
+        let tuple = TupleType::new(["string", "int"]).unwrap();
         assert!(tuple.convert("hello").is_err());
         assert!(tuple.convert("hello 42 extra").is_err());
     }

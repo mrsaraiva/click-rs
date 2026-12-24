@@ -1,0 +1,11 @@
+[package]
+name = "click-canonical-combined"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+click-rs = { path = "../../..", default-features = false }
+
+[workspace]
+

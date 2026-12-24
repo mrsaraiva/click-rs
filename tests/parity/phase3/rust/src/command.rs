@@ -8,7 +8,7 @@ use click::context::ContextBuilder;
 use click::error::{ClickError, ParamType};
 use click::option::ClickOption;
 
-use crate::util::{exit_code, py_repr, Output};
+use crate::util::{exit_code, param_str, param_strings, py_repr, Output};
 
 /// Run all command tests.
 pub fn run() {
@@ -30,7 +30,7 @@ fn test_command_creation() {
             let out = out.clone();
             move |_ctx| {
                 out.push("Hello, World!");
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -57,20 +57,23 @@ fn test_command_with_options() {
     let make_greet = |out: Output| {
         Command::new("greet")
             .option(ClickOption::new(&["--name", "-n"]).default("World").build())
-            .option(ClickOption::new(&["--count", "-c"]).default("1").build())
+            .option(
+                ClickOption::new(&["--count", "-c"])
+                    .default("1")
+                    .type_(click::INT)
+                    .build(),
+            )
             .callback(move |ctx| {
-                let name = ctx.get_param::<String>("name").map(|s| s.as_str()).unwrap_or("World");
-                let count: i32 = ctx
-                    .get_param::<String>("count")
-                    .map(|s| s.as_str())
-                    .unwrap_or("1")
-                    .parse()
+                let name = param_str(ctx, "name").unwrap_or("World");
+                let count = ctx
+                    .get_param("count")
+                    .and_then(click::ClickValue::as_i64)
                     .unwrap_or(1);
 
                 for _ in 0..count {
                     out.push(format!("Hello, {}!", name));
                 }
-                Ok(())
+                Ok(().into())
             })
             .build()
     };
@@ -111,9 +114,9 @@ fn test_command_with_arguments() {
         .callback({
             let out = out.clone();
             move |ctx| {
-                let filename = ctx.get_param::<String>("filename").map(|s| s.as_str()).unwrap_or("");
+                let filename = param_str(ctx, "filename").unwrap_or("");
                 out.push(format!("File: {}", filename));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -131,10 +134,10 @@ fn test_command_with_arguments() {
         .callback({
             let out = out.clone();
             move |ctx| {
-                let src = ctx.get_param::<String>("src").map(|s| s.as_str()).unwrap_or("");
-                let dst = ctx.get_param::<String>("dst").map(|s| s.as_str()).unwrap_or("");
+                let src = param_str(ctx, "src").unwrap_or("");
+                let dst = param_str(ctx, "dst").unwrap_or("");
                 out.push(format!("Copy {} -> {}", src, dst));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
@@ -151,17 +154,18 @@ fn test_command_with_arguments() {
         .callback({
             let out = out.clone();
             move |ctx| {
-                let files = ctx
-                    .get_param::<Vec<String>>("files")
-                    .cloned()
-                    .unwrap_or_default();
+                let files = param_strings(ctx, "files");
                 // Python prints list(files) so use Python list repr inside the output content.
                 out.push(format!("Files: {}", crate::util::py_list(&files)));
-                Ok(())
+                Ok(().into())
             }
         })
         .build();
-    let result = ls.main(vec!["a.txt".to_string(), "b.txt".to_string(), "c.txt".to_string()]);
+    let result = ls.main(vec![
+        "a.txt".to_string(),
+        "b.txt".to_string(),
+        "c.txt".to_string(),
+    ]);
     println!("# Command with variadic arguments:");
     println!("  args: {:?}", vec!["a.txt", "b.txt", "c.txt"]);
     println!("  output: {}", py_repr(&out.lines().join("\n")));
@@ -181,7 +185,7 @@ fn test_help_text_generation() {
         .option(
             ClickOption::new(&["--count", "-c"])
                 .default("1")
-                .type_any(click::INT)
+                .type_(click::INT)
                 .help("Number of greetings")
                 .build(),
         )
@@ -251,16 +255,22 @@ fn test_missing_required_parameter() {
     let cmd_opt = Command::new("cmd_opt")
         .option(ClickOption::new(&["--name", "-n"]).required().build())
         .callback(|ctx| {
-            let name = ctx.get_param::<String>("name").map(|s| s.as_str()).unwrap_or("");
+            let name = param_str(ctx, "name").unwrap_or("");
             let _ = name;
-            Ok(())
+            Ok(().into())
         })
         .build();
     let result = cmd_opt.main(vec![]);
     println!("# Missing required option:");
     println!("  args: {:?}", Vec::<&str>::new());
     if let Err(e) = &result {
-        if matches!(e, ClickError::MissingParameter { param_type: ParamType::Option, .. }) {
+        if matches!(
+            e,
+            ClickError::MissingParameter {
+                param_type: ParamType::Option,
+                ..
+            }
+        ) {
             println!("  error_type: 'MissingParameter'");
             println!("  param_type: 'option'");
         }
@@ -270,13 +280,19 @@ fn test_missing_required_parameter() {
     // Missing required argument
     let cmd_arg = Command::new("cmd_arg")
         .argument(Argument::new("filename").build())
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(().into()))
         .build();
     let result = cmd_arg.main(vec![]);
     println!("# Missing required argument:");
     println!("  args: {:?}", Vec::<&str>::new());
     if let Err(e) = &result {
-        if matches!(e, ClickError::MissingParameter { param_type: ParamType::Argument, .. }) {
+        if matches!(
+            e,
+            ClickError::MissingParameter {
+                param_type: ParamType::Argument,
+                ..
+            }
+        ) {
             println!("  error_type: 'MissingParameter'");
             println!("  param_type: 'argument'");
         }
@@ -291,18 +307,17 @@ fn test_callback_execution() {
     let callback_log: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 
-    let make_cmd = |out: Output,
-                    callback_log: std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+    let make_cmd = |out: Output, callback_log: std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
         Command::new("cmd")
             .option(ClickOption::new(&["--value"]).default("default").build())
             .callback(move |ctx| {
-                let value = ctx.get_param::<String>("value").map(|s| s.as_str()).unwrap_or("default");
+                let value = param_str(ctx, "value").unwrap_or("default");
                 callback_log
                     .lock()
                     .unwrap()
                     .push(format!("called with {}", value));
                 out.push(format!("value={}", value));
-                Ok(())
+                Ok(().into())
             })
             .build()
     };
@@ -335,9 +350,7 @@ fn test_callback_execution() {
 
     // Callback that raises
     let error_cmd = Command::new("error_cmd")
-        .callback(|_ctx| {
-            Err(ClickError::file_error("x.txt", "intentional error"))
-        })
+        .callback(|_ctx| Err(ClickError::file_error("x.txt", "intentional error")))
         .build();
     let result = error_cmd.main(vec![]);
     println!("# Callback that raises ClickException:");
@@ -353,4 +366,3 @@ fn test_callback_execution() {
         }
     }
 }
-

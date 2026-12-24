@@ -8,7 +8,7 @@ use click::context::ContextBuilder;
 use click::group::{CommandLike, Group};
 use click::option::ClickOption;
 
-use crate::util::{exit_code, py_repr, Output};
+use crate::util::{exit_code, param_bool, param_str, py_repr, Output};
 
 /// Run all group tests.
 pub fn run() {
@@ -34,7 +34,7 @@ fn test_group_with_subcommands() {
                     let out = out.clone();
                     move |_ctx| {
                         out.push("Initializing...");
-                        Ok(())
+                        Ok(().into())
                     }
                 })
                 .build(),
@@ -46,7 +46,7 @@ fn test_group_with_subcommands() {
                     let out = out.clone();
                     move |_ctx| {
                         out.push("Building...");
-                        Ok(())
+                        Ok(().into())
                     }
                 })
                 .build(),
@@ -54,7 +54,8 @@ fn test_group_with_subcommands() {
         .build();
 
     println!("# Group subcommand listing:");
-    let cmd_names = cli.list_commands();
+    let mut cmd_names = cli.list_commands();
+    cmd_names.sort_unstable();
     println!("  commands: {:?}", cmd_names);
 
     // Invoke init
@@ -68,7 +69,7 @@ fn test_group_with_subcommands() {
                     let out = out.clone();
                     move |_ctx| {
                         out.push("Initializing...");
-                        Ok(())
+                        Ok(().into())
                     }
                 })
                 .build(),
@@ -93,7 +94,7 @@ fn test_group_with_subcommands() {
                     let out = out.clone();
                     move |_ctx| {
                         out.push("Building...");
-                        Ok(())
+                        Ok(().into())
                     }
                 })
                 .build(),
@@ -112,17 +113,15 @@ fn test_subcommand_dispatch() {
     // Subcommand with argument
     let out = Output::new();
     let cli = Group::new("cli")
-        .option(ClickOption::new(&["--verbose", "-v"]).flag("true").build())
+        .option(ClickOption::new(&["--verbose", "-v"]).bool_flag().build())
         .callback({
             let out = out.clone();
             move |ctx| {
-                let verbose = ctx
-                    .get_param::<String>("verbose")
-                    .map_or(false, |v| v == "true");
+                let verbose = param_bool(ctx, "verbose");
                 if verbose {
                     out.push("Verbose mode enabled");
                 }
-                Ok(())
+                Ok(().into())
             }
         })
         .command(
@@ -132,9 +131,9 @@ fn test_subcommand_dispatch() {
                 .callback({
                     let out = out.clone();
                     move |ctx| {
-                        let name = ctx.get_param::<String>("name").map(|s| s.as_str()).unwrap_or("");
+                        let name = param_str(ctx, "name").unwrap_or("");
                         out.push(format!("Hello, {}!", name));
-                        Ok(())
+                        Ok(().into())
                     }
                 })
                 .build(),
@@ -142,13 +141,21 @@ fn test_subcommand_dispatch() {
         .command(
             Command::new("repeat")
                 .help("Repeat action.")
-                .option(ClickOption::new(&["--count", "-c"]).default("1").build())
+                .option(
+                    ClickOption::new(&["--count", "-c"])
+                        .default("1")
+                        .type_(click::INT)
+                        .build(),
+                )
                 .callback({
                     let out = out.clone();
                     move |ctx| {
-                        let count = ctx.get_param::<String>("count").map(|s| s.as_str()).unwrap_or("1");
+                        let count = ctx
+                            .get_param("count")
+                            .and_then(click::ClickValue::as_i64)
+                            .unwrap_or(1);
                         out.push(format!("Repeating {} times", count));
-                        Ok(())
+                        Ok(().into())
                     }
                 })
                 .build(),
@@ -164,17 +171,15 @@ fn test_subcommand_dispatch() {
     // Group option + subcommand
     let out = Output::new();
     let cli = Group::new("cli")
-        .option(ClickOption::new(&["--verbose", "-v"]).flag("true").build())
+        .option(ClickOption::new(&["--verbose", "-v"]).bool_flag().build())
         .callback({
             let out = out.clone();
             move |ctx| {
-                let verbose = ctx
-                    .get_param::<String>("verbose")
-                    .map_or(false, |v| v == "true");
+                let verbose = param_bool(ctx, "verbose");
                 if verbose {
                     out.push("Verbose mode enabled");
                 }
-                Ok(())
+                Ok(().into())
             }
         })
         .command(
@@ -184,15 +189,19 @@ fn test_subcommand_dispatch() {
                 .callback({
                     let out = out.clone();
                     move |ctx| {
-                        let name = ctx.get_param::<String>("name").map(|s| s.as_str()).unwrap_or("");
+                        let name = param_str(ctx, "name").unwrap_or("");
                         out.push(format!("Hello, {}!", name));
-                        Ok(())
+                        Ok(().into())
                     }
                 })
                 .build(),
         )
         .build();
-    let result = cli.main(vec!["-v".to_string(), "greet".to_string(), "Bob".to_string()]);
+    let result = cli.main(vec![
+        "-v".to_string(),
+        "greet".to_string(),
+        "Bob".to_string(),
+    ]);
     println!("# Group option + subcommand:");
     println!("  args: {:?}", vec!["-v", "greet", "Bob"]);
     for line in out.lines() {
@@ -206,19 +215,31 @@ fn test_subcommand_dispatch() {
         .command(
             Command::new("repeat")
                 .help("Repeat action.")
-                .option(ClickOption::new(&["--count", "-c"]).default("1").build())
+                .option(
+                    ClickOption::new(&["--count", "-c"])
+                        .default("1")
+                        .type_(click::INT)
+                        .build(),
+                )
                 .callback({
                     let out = out.clone();
                     move |ctx| {
-                        let count = ctx.get_param::<String>("count").map(|s| s.as_str()).unwrap_or("1");
+                        let count = ctx
+                            .get_param("count")
+                            .and_then(click::ClickValue::as_i64)
+                            .unwrap_or(1);
                         out.push(format!("Repeating {} times", count));
-                        Ok(())
+                        Ok(().into())
                     }
                 })
                 .build(),
         )
         .build();
-    let result = cli.main(vec!["repeat".to_string(), "-c".to_string(), "3".to_string()]);
+    let result = cli.main(vec![
+        "repeat".to_string(),
+        "-c".to_string(),
+        "3".to_string(),
+    ]);
     println!("# Subcommand with option:");
     println!("  args: {:?}", vec!["repeat", "-c", "3"]);
     println!("  output: {}", py_repr(&out.lines().join("\n")));
@@ -231,7 +252,7 @@ fn test_missing_command_errors() {
     let cli = Group::new("cli")
         // Match Python Click behavior: no args yields a usage error rather than help.
         .no_args_is_help(false)
-        .command(Command::new("hello").callback(|_ctx| Ok(())).build())
+        .command(Command::new("hello").callback(|_ctx| Ok(().into())).build())
         .build();
 
     // No subcommand provided
@@ -262,9 +283,21 @@ fn test_help_with_subcommand_listing() {
 
     let cli = Group::new("cli")
         .help("A sample CLI application.")
-        .command(Command::new("init").short_help("Initialize the project.").build())
-        .command(Command::new("build").short_help("Build the project.").build())
-        .command(Command::new("deploy").short_help("Deploy the project.").build())
+        .command(
+            Command::new("init")
+                .short_help("Initialize the project.")
+                .build(),
+        )
+        .command(
+            Command::new("build")
+                .short_help("Build the project.")
+                .build(),
+        )
+        .command(
+            Command::new("deploy")
+                .short_help("Deploy the project.")
+                .build(),
+        )
         .build();
 
     let ctx = ContextBuilder::new().info_name("cli").build();
@@ -274,7 +307,10 @@ fn test_help_with_subcommand_listing() {
     println!("  has_usage: {}", help_text.contains("Usage:"));
     println!("  has_docstring: {}", help_text.contains("sample CLI"));
     println!("  has_options_section: {}", help_text.contains("Options:"));
-    println!("  has_commands_section: {}", help_text.contains("Commands:"));
+    println!(
+        "  has_commands_section: {}",
+        help_text.contains("Commands:")
+    );
     println!("  lists_init: {}", help_text.contains("init"));
     println!("  lists_build: {}", help_text.contains("build"));
     println!("  lists_deploy: {}", help_text.contains("deploy"));
@@ -307,7 +343,7 @@ fn test_nested_groups() {
                     let out = out.clone();
                     move |_ctx| {
                         out.push("DB initialized");
-                        Ok(())
+                        Ok(().into())
                     }
                 })
                 .build(),
@@ -319,7 +355,7 @@ fn test_nested_groups() {
                     let out = out.clone();
                     move |_ctx| {
                         out.push("Migrations run");
-                        Ok(())
+                        Ok(().into())
                     }
                 })
                 .build(),
@@ -337,8 +373,16 @@ fn test_nested_groups() {
     // Help for nested group
     let db = Group::new("db")
         .help("Database commands.")
-        .command(Command::new("init").short_help("Initialize database.").build())
-        .command(Command::new("migrate").short_help("Run migrations.").build())
+        .command(
+            Command::new("init")
+                .short_help("Initialize database.")
+                .build(),
+        )
+        .command(
+            Command::new("migrate")
+                .short_help("Run migrations.")
+                .build(),
+        )
         .build();
     let ctx = ContextBuilder::new().info_name("db").build();
     let help_text = db.get_help(&ctx);
@@ -362,7 +406,7 @@ fn test_invoke_without_command() {
                 if ctx.invoked_subcommand().is_none() {
                     out.push("No subcommand invoked");
                 }
-                Ok(())
+                Ok(().into())
             }
         })
         .command(
@@ -371,7 +415,7 @@ fn test_invoke_without_command() {
                     let out = out.clone();
                     move |_ctx| {
                         out.push("Subcommand executed");
-                        Ok(())
+                        Ok(().into())
                     }
                 })
                 .build(),
@@ -387,14 +431,14 @@ fn test_invoke_without_command() {
     let out = Output::new();
     let cli = Group::new("cli")
         .invoke_without_command(true)
-        .callback(|_ctx| Ok(()))
+        .callback(|_ctx| Ok(().into()))
         .command(
             Command::new("sub")
                 .callback({
                     let out = out.clone();
                     move |_ctx| {
                         out.push("Subcommand executed");
-                        Ok(())
+                        Ok(().into())
                     }
                 })
                 .build(),
@@ -420,7 +464,7 @@ fn test_chain_mode() {
                 Command::new(&cmd_name)
                     .callback(move |_ctx| {
                         out.push(format!("{} executed", cmd_name_for_cb));
-                        Ok(())
+                        Ok(().into())
                     })
                     .build(),
             );
@@ -451,7 +495,11 @@ fn test_chain_mode() {
     // All three commands
     let out = Output::new();
     let cli = build_chain(out.clone(), vec!["cmd1", "cmd2", "cmd3"]);
-    let result = cli.main(vec!["cmd1".to_string(), "cmd2".to_string(), "cmd3".to_string()]);
+    let result = cli.main(vec![
+        "cmd1".to_string(),
+        "cmd2".to_string(),
+        "cmd3".to_string(),
+    ]);
     println!("# Chain with three commands:");
     println!("  args: {:?}", vec!["cmd1", "cmd2", "cmd3"]);
     for line in out.lines() {

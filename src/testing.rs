@@ -13,11 +13,12 @@
 //! ```rust
 //! use click::testing::CliRunner;
 //! use click::command::Command;
+//! use click::ClickValue;
 //!
 //! let cmd = Command::new("hello")
 //!     .callback(|_ctx| {
 //!         // Your command logic here
-//!         Ok(())
+//!         Ok(ClickValue::Null)
 //!     })
 //!     .build();
 //!
@@ -302,13 +303,16 @@ where
 /// ```rust
 /// use click::testing::CliRunner;
 /// use click::command::Command;
+/// use click::ClickValue;
 ///
 /// let cmd = Command::new("greet")
 ///     .callback(|ctx| {
-///         let default_name = "World".to_string();
-///         let name = ctx.get_param::<String>("name").unwrap_or(&default_name);
+///         let name = ctx
+///             .get_param("name")
+///             .and_then(ClickValue::as_str)
+///             .unwrap_or("World");
 ///         // Use name for greeting
-///         Ok(())
+///         Ok(ClickValue::Null)
 ///     })
 ///     .build();
 ///
@@ -431,11 +435,12 @@ impl CliRunner {
     /// ```rust
     /// use click::testing::CliRunner;
     /// use click::command::Command;
+    /// use click::ClickValue;
     ///
     /// let cmd = Command::new("hello")
     ///     .callback(|_| {
     ///         println!("Hello!");
-    ///         Ok(())
+    ///         Ok(ClickValue::Null)
     ///     })
     ///     .build();
     ///
@@ -459,9 +464,10 @@ impl CliRunner {
     /// ```rust
     /// use click::testing::CliRunner;
     /// use click::command::Command;
+    /// use click::ClickValue;
     ///
     /// let cmd = Command::new("echo")
-    ///     .callback(|_| Ok(()))
+    ///     .callback(|_| Ok(ClickValue::Null))
     ///     .build();
     ///
     /// let result = CliRunner::new().invoke_with_input(&cmd, &[], Some("test input"));
@@ -917,6 +923,7 @@ macro_rules! assert_output_contains {
 mod tests {
     use super::*;
     use crate::command::Command;
+    use crate::ClickValue;
 
     #[test]
     fn test_cli_runner_new() {
@@ -957,7 +964,9 @@ mod tests {
 
     #[test]
     fn test_invoke_simple_command() {
-        let cmd = Command::new("test").callback(|_ctx| Ok(())).build();
+        let cmd = Command::new("test")
+            .callback(|_ctx| Ok(ClickValue::Null))
+            .build();
 
         let runner = CliRunner::new();
         let result = runner.invoke(&cmd, &[]);

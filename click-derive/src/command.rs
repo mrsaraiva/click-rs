@@ -9,6 +9,7 @@ use crate::attrs::{
     to_kebab_case, ArgumentAttr, CommandAttr, ConfirmationOptionAttr, FieldAttr, HelpOptionAttr,
     OptionAttr, PasswordOptionAttr, VersionOptionAttr,
 };
+use crate::value::{conversion, mismatch_error};
 
 /// Parsed field information
 struct FieldInfo {
@@ -173,7 +174,7 @@ pub fn expand_command(input: DeriveInput) -> Result<TokenStream> {
             /// Build a click Command with a callback that calls self.run().
             pub fn command_with_run<F>(run_fn: F) -> click::Command
             where
-                F: Fn(#name, &click::Context) -> click::Result<()> + Send + Sync + 'static,
+                F: Fn(#name, &click::Context) -> click::Result<click::ClickValue> + Send + Sync + 'static,
             {
                 click::Command::new(#cmd_name)
                     .help(#help_text)
@@ -197,7 +198,7 @@ pub fn expand_command(input: DeriveInput) -> Result<TokenStream> {
             }
 
             /// Extract field values from a Context to create an instance.
-            pub fn from_context(ctx: &click::Context) -> click::Result<Self> {
+            pub fn from_context(ctx: &std::sync::Arc<click::Context>) -> click::Result<Self> {
                 #(#field_extractions)*
 
                 Ok(Self {
@@ -208,7 +209,7 @@ pub fn expand_command(input: DeriveInput) -> Result<TokenStream> {
             /// Run this command with the given arguments.
             pub fn main_with<F>(args: Vec<String>, run_fn: F) -> click::Result<()>
             where
-                F: Fn(#name, &click::Context) -> click::Result<()> + Send + Sync + 'static,
+                F: Fn(#name, &click::Context) -> click::Result<click::ClickValue> + Send + Sync + 'static,
             {
                 Self::command_with_run(run_fn).main(args)
             }
@@ -463,38 +464,34 @@ fn generate_option_builders(fields: &[FieldInfo]) -> Result<Vec<TokenStream>> {
             };
 
             // Handle explicit type converter expression
-            let type_opt = match &opt_attr.type_expr {
-                Some(expr) => quote! { .type_any(#expr) },
-                None => quote! {},
+            let type_opt = match (&opt_attr.type_expr, &opt_attr.custom_type_expr) {
+                (Some(expr), None) => quote! { .type_(#expr) },
+                (None, Some(expr)) => quote! { .custom_type(#expr) },
+                (None, None) => quote! {},
+                (Some(_), Some(_)) => unreachable!("attribute parser rejects conflicting types"),
             };
 
             // Handle validator callback
             let validate_opt = match &opt_attr.validate {
                 Some(validator) => {
                     let validator_ty = if is_option_type(field_ty) {
-                        let inner = extract_inner_type(field_ty).ok_or_else(|| {
+                        extract_inner_type(field_ty).ok_or_else(|| {
                             Error::new_spanned(
                                 field_ty,
                                 "#[option(validate = ...)] requires Option<T> to use a concrete T",
                             )
-                        })?;
-                        quote! { #inner }
+                        })?
                     } else {
-                        quote! { #field_ty }
+                        field_ty
                     };
 
+                    let conversion = conversion(quote! { &value }, validator_ty)?;
+                    let mismatch = mismatch_error(quote! { param.human_readable_name() });
                     quote! {
                         .callback(|_ctx, param, value| {
-                            let __typed = value
-                                .downcast_ref::<#validator_ty>()
-                                .ok_or_else(|| {
-                                    click::ClickError::bad_parameter_named(
-                                        "validator type mismatch for parameter value",
-                                        param.human_readable_name(),
-                                    )
-                                })?;
+                            let __typed: #validator_ty = (#conversion).ok_or_else(|| #mismatch)?;
                             let __validator: fn(&#validator_ty) -> std::result::Result<(), String> = #validator;
-                            __validator(__typed).map_err(|msg| {
+                            __validator(&__typed).map_err(|msg| {
                                 click::ClickError::bad_parameter_named(msg, param.human_readable_name())
                             })?;
                             Ok(value)
@@ -608,35 +605,31 @@ fn generate_argument_builders(fields: &[FieldInfo]) -> Result<Vec<TokenStream>> 
             };
 
             // Handle explicit type converter expression
-            let type_opt = match &arg_attr.type_expr {
-                Some(expr) => quote! { .type_(#expr) },
-                None => quote! {},
+            let type_opt = match (&arg_attr.type_expr, &arg_attr.custom_type_expr) {
+                (Some(expr), None) => quote! { .type_(#expr) },
+                (None, Some(expr)) => quote! { .custom_type(#expr) },
+                (None, None) => quote! {},
+                (Some(_), Some(_)) => unreachable!("attribute parser rejects conflicting types"),
             };
 
             // Handle validator callback
             let validate_opt = match &arg_attr.validate {
                 Some(validator) => {
                     let validator_ty = if is_option_type(field_ty) {
-                        let inner = extract_inner_type(field_ty).ok_or_else(|| {
+                        extract_inner_type(field_ty).ok_or_else(|| {
                             Error::new_spanned(field_ty, "#[argument(validate = ...)] requires Option<T> to use a concrete T")
-                        })?;
-                        quote! { #inner }
+                        })?
                     } else {
-                        quote! { #field_ty }
+                        field_ty
                     };
 
+                    let conversion = conversion(quote! { &value }, validator_ty)?;
+                    let mismatch = mismatch_error(quote! { param.human_readable_name() });
                     quote! {
                         .callback(|_ctx, param, value| {
-                            let __typed = value
-                                .downcast_ref::<#validator_ty>()
-                                .ok_or_else(|| {
-                                    click::ClickError::bad_parameter_named(
-                                        "validator type mismatch for parameter value",
-                                        param.human_readable_name(),
-                                    )
-                                })?;
+                            let __typed: #validator_ty = (#conversion).ok_or_else(|| #mismatch)?;
                             let __validator: fn(&#validator_ty) -> std::result::Result<(), String> = #validator;
-                            __validator(__typed).map_err(|msg| {
+                            __validator(&__typed).map_err(|msg| {
                                 click::ClickError::bad_parameter_named(msg, param.human_readable_name())
                             })?;
                             Ok(value)
@@ -703,24 +696,19 @@ fn generate_field_extractions(fields: &[FieldInfo]) -> Result<Vec<TokenStream>> 
                 });
             }
             FieldAttr::PassContext => {
-                let msg = format!(
-                    "click-derive: #[pass_context] requires an active thread-local context (field `{}`)",
-                    field_name_str
-                );
                 if is_option_type(field_ty) {
                     extractions.push(quote! {
-                        let #field_name = click::context::get_current_context();
+                        let #field_name = Some(std::sync::Arc::clone(ctx));
                     });
                 } else {
                     extractions.push(quote! {
-                        let #field_name = click::context::get_current_context()
-                            .ok_or_else(|| click::ClickError::usage(#msg))?;
+                        let #field_name = std::sync::Arc::clone(ctx);
                     });
                 }
             }
             FieldAttr::PassObj => {
                 let msg = format!(
-                    "click-derive: #[pass_obj] requires a context object of the expected type (field `{}`)",
+                    "click-derive: #[pass_obj] requires a Rust-only resource of the expected type (field `{}`)",
                     field_name_str
                 );
                 if is_option_type(field_ty) {
@@ -731,11 +719,14 @@ fn generate_field_extractions(fields: &[FieldInfo]) -> Result<Vec<TokenStream>> 
                         )
                     })?;
                     extractions.push(quote! {
-                        let #field_name = ctx.obj::<#inner_ty>().cloned();
+                        let #field_name = ctx
+                            .get_resource::<#inner_ty>(std::any::type_name::<#inner_ty>())
+                            .cloned();
                     });
                 } else {
                     extractions.push(quote! {
-                        let #field_name = ctx.obj::<#field_ty>()
+                        let #field_name = ctx
+                            .get_resource::<#field_ty>(std::any::type_name::<#field_ty>())
                             .cloned()
                             .ok_or_else(|| click::ClickError::usage(#msg))?;
                     });
@@ -759,128 +750,56 @@ fn generate_option_extraction(
     field_ty: &Type,
     opt_attr: &OptionAttr,
 ) -> Result<TokenStream> {
-    let use_typed = opt_attr.type_expr.is_some();
-
-    // For count options
-    if opt_attr.is_count {
-        return Ok(quote! {
-            let #field_name = ctx.get_param::<usize>(#option_name)
-                .cloned()
-                .unwrap_or(0) as #field_ty;
-        });
-    }
-
-    // For flag options (bool)
-    if (opt_attr.is_flag || is_bool_type(field_ty)) && opt_attr.flag_value.is_none() {
-        return Ok(quote! {
-            let #field_name = ctx.get_param::<bool>(#option_name)
-                .cloned()
-                .unwrap_or(false);
-        });
-    }
-
-    // For Vec types
-    if is_vec_type(field_ty) {
-        if use_typed {
-            return Ok(quote! {
-                let #field_name = ctx.get_param::<#field_ty>(#option_name)
-                    .cloned()
-                    .unwrap_or_default();
-            });
-        }
-        return Ok(quote! {
-            let #field_name = ctx.get_param::<Vec<String>>(#option_name)
-                .cloned()
-                .map(|v| {
-                    v.into_iter()
-                        .filter_map(|s| s.parse().ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-        });
-    }
-
-    // For Option types
+    // Optional fields preserve absence while still rejecting a present value
+    // whose closed semantic variant cannot populate the Rust field.
     if is_option_type(field_ty) {
-        if use_typed {
-            let inner_ty = extract_inner_type(field_ty).ok_or_else(|| {
-                Error::new_spanned(
-                    field_ty,
-                    "#[option(type = ...)] with Option<T> requires concrete T",
-                )
-            })?;
-            return Ok(quote! {
-                let #field_name = ctx.get_param::<#inner_ty>(#option_name).cloned();
-            });
-        }
+        let inner_ty = extract_inner_type(field_ty).ok_or_else(|| {
+            Error::new_spanned(field_ty, "#[option] requires a concrete Option<T> type")
+        })?;
+        let conversion = conversion(quote! { __click_value }, inner_ty)?;
+        let mismatch = mismatch_error(quote! { #option_name });
         return Ok(quote! {
-            let #field_name = ctx.get_param::<String>(#option_name)
-                .and_then(|s| s.parse().ok());
+            let #field_name = ctx
+                .get_param(#option_name)
+                .map(|__click_value| (#conversion).ok_or_else(|| #mismatch))
+                .transpose()?;
         });
     }
 
-    // For regular types with defaults
+    let conversion = conversion(quote! { __click_value }, field_ty)?;
+    let mismatch = mismatch_error(quote! { #option_name });
+
+    // Explicit Rust defaults apply only when Click did not produce a value.
     if let Some(default_expr) = &opt_attr.default {
-        if use_typed {
-            return Ok(quote! {
-                let #field_name = ctx.get_param::<#field_ty>(#option_name)
-                    .cloned()
-                    .unwrap_or(#default_expr);
-            });
-        }
         return Ok(quote! {
-            let #field_name = ctx.get_param::<String>(#option_name)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(#default_expr);
+            let #field_name = match ctx.get_param(#option_name) {
+                Some(__click_value) => (#conversion).ok_or_else(|| #mismatch)?,
+                None => #default_expr,
+            };
         });
     }
 
-    // For required options
     if opt_attr.required {
-        if use_typed {
-            return Ok(quote! {
-                let #field_name = ctx.get_param::<#field_ty>(#option_name)
-                    .cloned()
-                    .ok_or_else(|| click::ClickError::MissingParameter {
-                        message: None,
-                        param_name: Some(#option_name.to_string()),
-                        param_hint: None,
-                        param_type: click::ParamType::Option,
-                        ctx: None,
-                    })?;
-            });
-        }
         return Ok(quote! {
-            let #field_name = ctx.get_param::<String>(#option_name)
+            let __click_value = ctx.get_param(#option_name)
                 .ok_or_else(|| click::ClickError::MissingParameter {
                     message: None,
                     param_name: Some(#option_name.to_string()),
                     param_hint: None,
                     param_type: click::ParamType::Option,
                     ctx: None,
-                })?
-                .parse()
-                .map_err(|_| click::ClickError::BadParameter {
-                    message: format!("Invalid value for '{}'", #option_name),
-                    param_name: Some(#option_name.to_string()),
-                    param_hint: None,
-                    ctx: None,
                 })?;
+            let #field_name = (#conversion).ok_or_else(|| #mismatch)?;
         });
     }
 
-    // Default case - try to get or use Default::default()
-    if use_typed {
-        return Ok(quote! {
-            let #field_name = ctx.get_param::<#field_ty>(#option_name)
-                .cloned()
-                .unwrap_or_default();
-        });
-    }
+    // Counts, flags, lists, and ordinary optional options use their Rust
+    // default only when no semantic value was produced.
     Ok(quote! {
-        let #field_name = ctx.get_param::<String>(#option_name)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_default();
+        let #field_name = match ctx.get_param(#option_name) {
+            Some(__click_value) => (#conversion).ok_or_else(|| #mismatch)?,
+            None => Default::default(),
+        };
     })
 }
 
@@ -891,110 +810,51 @@ fn generate_argument_extraction(
     field_ty: &Type,
     arg_attr: &ArgumentAttr,
 ) -> Result<TokenStream> {
-    let use_typed = arg_attr.type_expr.is_some();
-
-    // For Vec types
-    if is_vec_type(field_ty) || arg_attr.multiple {
-        if use_typed {
-            return Ok(quote! {
-                let #field_name = ctx.get_param::<#field_ty>(#field_name_str)
-                    .cloned()
-                    .unwrap_or_default();
-            });
-        }
-        return Ok(quote! {
-            let #field_name = ctx.get_param::<Vec<String>>(#field_name_str)
-                .cloned()
-                .map(|v| {
-                    v.into_iter()
-                        .filter_map(|s| s.parse().ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-        });
-    }
-
-    // For Option types
     if is_option_type(field_ty) {
-        if use_typed {
-            let inner_ty = extract_inner_type(field_ty).ok_or_else(|| {
-                Error::new_spanned(
-                    field_ty,
-                    "#[argument(type = ...)] with Option<T> requires concrete T",
-                )
-            })?;
-            return Ok(quote! {
-                let #field_name = ctx.get_param::<#inner_ty>(#field_name_str).cloned();
-            });
-        }
+        let inner_ty = extract_inner_type(field_ty).ok_or_else(|| {
+            Error::new_spanned(field_ty, "#[argument] requires a concrete Option<T> type")
+        })?;
+        let conversion = conversion(quote! { __click_value }, inner_ty)?;
+        let mismatch = mismatch_error(quote! { #field_name_str });
         return Ok(quote! {
-            let #field_name = ctx.get_param::<String>(#field_name_str)
-                .and_then(|s| s.parse().ok());
+            let #field_name = ctx
+                .get_param(#field_name_str)
+                .map(|__click_value| (#conversion).ok_or_else(|| #mismatch))
+                .transpose()?;
         });
     }
 
-    // For arguments with defaults
+    let conversion = conversion(quote! { __click_value }, field_ty)?;
+    let mismatch = mismatch_error(quote! { #field_name_str });
+
     if let Some(default_expr) = &arg_attr.default {
-        if use_typed {
-            return Ok(quote! {
-                let #field_name = ctx.get_param::<#field_ty>(#field_name_str)
-                    .cloned()
-                    .unwrap_or(#default_expr);
-            });
-        }
         return Ok(quote! {
-            let #field_name = ctx.get_param::<String>(#field_name_str)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(#default_expr);
+            let #field_name = match ctx.get_param(#field_name_str) {
+                Some(__click_value) => (#conversion).ok_or_else(|| #mismatch)?,
+                None => #default_expr,
+            };
         });
     }
 
-    // Required is the default for arguments
     let is_required = arg_attr.required.unwrap_or(true);
     if is_required {
-        if use_typed {
-            return Ok(quote! {
-                let #field_name = ctx.get_param::<#field_ty>(#field_name_str)
-                    .cloned()
-                    .ok_or_else(|| click::ClickError::MissingParameter {
-                        message: None,
-                        param_name: Some(#field_name_str.to_string()),
-                        param_hint: None,
-                        param_type: click::ParamType::Argument,
-                        ctx: None,
-                    })?;
-            });
-        }
         return Ok(quote! {
-            let #field_name = ctx.get_param::<String>(#field_name_str)
+            let __click_value = ctx.get_param(#field_name_str)
                 .ok_or_else(|| click::ClickError::MissingParameter {
                     message: None,
                     param_name: Some(#field_name_str.to_string()),
                     param_hint: None,
                     param_type: click::ParamType::Argument,
                     ctx: None,
-                })?
-                .parse()
-                .map_err(|_| click::ClickError::BadParameter {
-                    message: format!("Invalid value for '{}'", #field_name_str),
-                    param_name: Some(#field_name_str.to_string()),
-                    param_hint: None,
-                    ctx: None,
                 })?;
+            let #field_name = (#conversion).ok_or_else(|| #mismatch)?;
         });
     }
 
-    // Optional argument
-    if use_typed {
-        return Ok(quote! {
-            let #field_name = ctx.get_param::<#field_ty>(#field_name_str)
-                .cloned()
-                .unwrap_or_default();
-        });
-    }
     Ok(quote! {
-        let #field_name = ctx.get_param::<String>(#field_name_str)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_default();
+        let #field_name = match ctx.get_param(#field_name_str) {
+            Some(__click_value) => (#conversion).ok_or_else(|| #mismatch)?,
+            None => Default::default(),
+        };
     })
 }

@@ -1,24 +1,3 @@
-use std::sync::{Arc, Mutex};
-
-#[derive(Clone, Default)]
-pub struct Output {
-    inner: Arc<Mutex<Vec<String>>>,
-}
-
-impl Output {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn push(&self, line: impl Into<String>) {
-        self.inner.lock().unwrap().push(line.into());
-    }
-
-    pub fn lines(&self) -> Vec<String> {
-        self.inner.lock().unwrap().clone()
-    }
-}
-
 /// Python-like `repr()` for a string, using single quotes when possible.
 pub fn py_repr(value: &str) -> String {
     let quote = if value.contains('\'') && !value.contains('"') {
@@ -57,4 +36,3 @@ pub fn py_repr(value: &str) -> String {
     out.push(quote);
     out
 }
-

@@ -65,7 +65,7 @@ pub enum ParsedValue {
     /// Multiple string values (for append or multi-valued options).
     Multiple(Vec<String>),
     /// A count of occurrences.
-    Count(usize),
+    Count(i64),
     /// A boolean flag value.
     Flag(bool),
     /// Value was not set (placeholder for missing optional values).
@@ -100,7 +100,7 @@ impl ParsedValue {
     }
 
     /// Get as a count, if applicable.
-    pub fn as_count(&self) -> Option<usize> {
+    pub fn as_count(&self) -> Option<i64> {
         match self {
             ParsedValue::Count(n) => Some(*n),
             _ => None,
@@ -1341,7 +1341,7 @@ mod tests {
         let (opts, _remaining, _) = parser.parse_args(args).unwrap();
 
         // --name should NOT be parsed as an option since we stopped at file1.txt
-        assert!(opts.get("name").is_none() || opts.get("name") == Some(&ParsedValue::Unset));
+        assert!(matches!(opts.get("name"), None | Some(ParsedValue::Unset)));
         assert_eq!(
             opts.get("files"),
             Some(&ParsedValue::Multiple(vec![

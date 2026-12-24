@@ -8,12 +8,12 @@
 //!
 //! Based on Python Click's `core.py:Parameter` class (line 2027+).
 
-use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::context::Context;
 use crate::error::ClickError;
+use crate::value::ClickValue;
 
 // =============================================================================
 // Nargs Enum
@@ -173,13 +173,7 @@ pub trait Parameter: Send + Sync + fmt::Debug {
 /// Receives the current context, the parameter, and the converted value.
 /// Returns the (possibly transformed) value or an error.
 pub type ParameterCallback = Arc<
-    dyn Fn(
-            &Context,
-            &dyn Parameter,
-            Arc<dyn Any + Send + Sync>,
-        ) -> Result<Arc<dyn Any + Send + Sync>, ClickError>
-        + Send
-        + Sync,
+    dyn Fn(&Context, &dyn Parameter, ClickValue) -> Result<ClickValue, ClickError> + Send + Sync,
 >;
 
 /// Common configuration for all parameter types.

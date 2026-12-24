@@ -170,11 +170,12 @@ mod tests {
 
     #[test]
     fn test_copy_clone() {
+        fn assert_copy_clone<T: Copy + Clone>() {}
+
+        assert_copy_clone::<ParameterSource>();
         let source = ParameterSource::CommandLine;
         let copied = source; // Copy
-        let cloned = source.clone(); // Clone
         assert_eq!(source, copied);
-        assert_eq!(source, cloned);
     }
 
     #[test]

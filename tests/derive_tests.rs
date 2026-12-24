@@ -1,8 +1,13 @@
 //! Integration tests for the derive macros.
+//!
+//! Invocation contexts are intentionally thread-confined, while the public
+//! callback contract retains them in `Arc` for stable identity and lifetimes.
+#![allow(clippy::arc_with_non_send_sync)]
 
 use click::CommandLike;
-use click_derive::Command;
+use click_derive::{Command, Group};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// A simple greeter command
 #[derive(Command)]
@@ -13,7 +18,7 @@ struct Greet {
     name: String,
 
     /// Number of times to greet
-    #[option(short, long, default = 1)]
+    #[option(short, long, default = 1, type = click::INT)]
     count: i32,
 
     /// Be verbose
@@ -75,7 +80,7 @@ fn test_command_with_callback() {
                 .unwrap()
                 .push("(verbose mode)".to_string());
         }
-        Ok(())
+        Ok(click::ClickValue::Null)
     });
 
     // Test with default count
@@ -95,7 +100,7 @@ fn test_command_with_callback() {
                 .unwrap()
                 .push(format!("Hello, {}!", greet.name));
         }
-        Ok(())
+        Ok(click::ClickValue::Null)
     });
 
     cmd.main(vec![
@@ -112,20 +117,159 @@ fn test_command_with_callback() {
 }
 
 #[test]
+fn test_command_callback_preserves_click_value_result() {
+    let cmd = Greet::command_with_run(|greet, _ctx| {
+        Ok(click::ClickValue::String(format!(
+            "{}:{}",
+            greet.name, greet.count
+        )))
+    });
+    let ctx = Arc::new(
+        cmd.make_context("greet", vec!["Ada".to_string()], None)
+            .unwrap(),
+    );
+
+    assert_eq!(
+        cmd.invoke(&ctx).unwrap(),
+        click::ClickValue::String("Ada:1".to_string())
+    );
+}
+
+#[test]
 fn test_command_from_context() {
     let cmd = Greet::command();
-    let ctx = cmd
-        .make_context(
+    let ctx = Arc::new(
+        cmd.make_context(
             "greet",
             vec!["--count".to_string(), "2".to_string(), "Bob".to_string()],
             None,
         )
-        .unwrap();
+        .unwrap(),
+    );
 
     let greet = Greet::from_context(&ctx).unwrap();
+    assert_eq!(ctx.get_param("count"), Some(&click::ClickValue::I64(2)));
     assert_eq!(greet.name, "Bob");
     assert_eq!(greet.count, 2);
     assert!(!greet.verbose);
+}
+
+#[test]
+fn test_from_context_rejects_parseable_string_for_integer() {
+    let mut ctx = click::ContextBuilder::new().build();
+    ctx.params_mut().insert(
+        "name".to_string(),
+        click::ClickValue::String("Ada".to_string()),
+    );
+    ctx.params_mut().insert(
+        "count".to_string(),
+        click::ClickValue::String("17".to_string()),
+    );
+
+    let ctx = Arc::new(ctx);
+    let error = match Greet::from_context(&ctx) {
+        Ok(_) => panic!("mismatched semantic value should fail extraction"),
+        Err(error) => error,
+    };
+    assert!(error
+        .to_string()
+        .contains("semantic value does not match the derived Rust field type"));
+}
+
+#[test]
+fn test_from_context_rejects_parseable_string_for_bool() {
+    let mut ctx = click::ContextBuilder::new().build();
+    ctx.params_mut().insert(
+        "name".to_string(),
+        click::ClickValue::String("Ada".to_string()),
+    );
+    ctx.params_mut()
+        .insert("count".to_string(), click::ClickValue::I64(1));
+    ctx.params_mut().insert(
+        "verbose".to_string(),
+        click::ClickValue::String("true".to_string()),
+    );
+
+    let error = match Greet::from_context(&Arc::new(ctx)) {
+        Ok(_) => panic!("parseable string must not populate a bool field"),
+        Err(error) => error,
+    };
+    assert!(error
+        .to_string()
+        .contains("semantic value does not match the derived Rust field type"));
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeriveResource {
+    value: i32,
+}
+
+#[derive(Command)]
+#[command(name = "resource")]
+struct ResourceCmd {
+    #[pass_obj]
+    resource: DeriveResource,
+}
+
+#[test]
+fn test_pass_obj_uses_rust_only_resource_store() {
+    let ctx = Arc::new(
+        click::ContextBuilder::new()
+            .resource(
+                std::any::type_name::<DeriveResource>(),
+                DeriveResource { value: 42 },
+            )
+            .build(),
+    );
+
+    let parsed = ResourceCmd::from_context(&ctx).unwrap();
+    assert_eq!(parsed.resource, DeriveResource { value: 42 });
+}
+
+#[derive(Command)]
+#[command(name = "explicit-context")]
+struct ExplicitContextCmd {
+    #[pass_context]
+    context: Arc<click::Context>,
+}
+
+#[derive(Group)]
+#[group(name = "explicit-context-group", invoke_without_command)]
+struct ExplicitContextGroup {
+    #[pass_context]
+    context: Option<Arc<click::Context>>,
+}
+
+#[test]
+fn test_pass_context_uses_explicit_arc_outside_tls() {
+    assert!(click::get_current_context().is_none());
+    let explicit = Arc::new(click::ContextBuilder::new().info_name("explicit").build());
+
+    let command = ExplicitContextCmd::from_context(&explicit).unwrap();
+    let group = ExplicitContextGroup::from_context(&explicit).unwrap();
+
+    assert!(Arc::ptr_eq(&command.context, &explicit));
+    assert!(Arc::ptr_eq(group.context.as_ref().unwrap(), &explicit));
+    assert!(click::get_current_context().is_none());
+}
+
+#[test]
+fn test_pass_context_explicit_arc_wins_over_different_tls_context() {
+    let ambient = Arc::new(click::ContextBuilder::new().info_name("ambient").build());
+    let explicit = Arc::new(click::ContextBuilder::new().info_name("explicit").build());
+    let scope = click::context::enter_context(Arc::clone(&ambient));
+
+    let command = ExplicitContextCmd::from_context(&explicit).unwrap();
+    let group = ExplicitContextGroup::from_context(&explicit).unwrap();
+
+    assert!(Arc::ptr_eq(&command.context, &explicit));
+    assert!(Arc::ptr_eq(group.context.as_ref().unwrap(), &explicit));
+    assert!(!Arc::ptr_eq(&command.context, &ambient));
+    assert!(Arc::ptr_eq(
+        &click::get_current_context().unwrap(),
+        &ambient
+    ));
+    drop(scope);
 }
 
 /// Test command with optional argument
@@ -146,15 +290,16 @@ fn test_optional_argument() {
     let cmd = OptionalArgs::command();
 
     // Without argument
-    let ctx = cmd.make_context("optional", vec![], None).unwrap();
+    let ctx = Arc::new(cmd.make_context("optional", vec![], None).unwrap());
     let args = OptionalArgs::from_context(&ctx).unwrap();
     assert!(args.filename.is_none());
     assert!(args.output.is_none());
 
     // With argument
-    let ctx = cmd
-        .make_context("optional", vec!["test.txt".to_string()], None)
-        .unwrap();
+    let ctx = Arc::new(
+        cmd.make_context("optional", vec!["test.txt".to_string()], None)
+            .unwrap(),
+    );
     let args = OptionalArgs::from_context(&ctx).unwrap();
     assert_eq!(args.filename, Some("test.txt".to_string()));
 }
@@ -176,8 +321,8 @@ struct MultiValues {
 fn test_multiple_values() {
     let cmd = MultiValues::command();
 
-    let ctx = cmd
-        .make_context(
+    let ctx = Arc::new(
+        cmd.make_context(
             "multi",
             vec![
                 "-t".to_string(),
@@ -189,7 +334,8 @@ fn test_multiple_values() {
             ],
             None,
         )
-        .unwrap();
+        .unwrap(),
+    );
 
     let args = MultiValues::from_context(&ctx).unwrap();
     assert_eq!(args.files, vec!["file1.txt", "file2.txt"]);
@@ -210,18 +356,19 @@ fn test_count_option() {
     let cmd = VerboseCmd::command();
 
     // No -v flags
-    let ctx = cmd.make_context("verbose", vec![], None).unwrap();
+    let ctx = Arc::new(cmd.make_context("verbose", vec![], None).unwrap());
     let args = VerboseCmd::from_context(&ctx).unwrap();
     assert_eq!(args.verbose, 0);
 
     // Multiple -v flags
-    let ctx = cmd
-        .make_context(
+    let ctx = Arc::new(
+        cmd.make_context(
             "verbose",
             vec!["-v".to_string(), "-v".to_string(), "-v".to_string()],
             None,
         )
-        .unwrap();
+        .unwrap(),
+    );
     let args = VerboseCmd::from_context(&ctx).unwrap();
     assert_eq!(args.verbose, 3);
 }
@@ -293,9 +440,9 @@ struct AutoRunCmd {
 }
 
 impl AutoRunCmd {
-    fn run(&self, _ctx: &click::Context) -> click::Result<()> {
+    fn run(&self, _ctx: &click::Context) -> click::Result<click::ClickValue> {
         AUTO_RUN_CALLED.store(true, Ordering::SeqCst);
-        Ok(())
+        Ok(click::ClickValue::Null)
     }
 }
 
@@ -311,12 +458,12 @@ fn test_command_run_attribute_wires_callback() {
 #[click::command(name = "fn-greet", help = "Function macro test command")]
 fn fn_greet(
     #[argument] name: String,
-    #[option(short, long, default = 1)] count: i32,
-) -> click::Result<()> {
+    #[option(short, long, default = 1, type = click::INT)] count: i32,
+) -> click::Result<click::ClickValue> {
     for _ in 0..count {
         let _ = &name;
     }
-    Ok(())
+    Ok(click::ClickValue::Null)
 }
 
 #[test]
@@ -334,29 +481,29 @@ fn test_function_command_attribute_macro() {
 }
 
 #[click::command(name = "leaf-one")]
-fn leaf_one() -> click::Result<()> {
-    Ok(())
+fn leaf_one() -> click::Result<click::ClickValue> {
+    Ok(click::ClickValue::Null)
 }
 
 #[click::command(name = "leaf-two")]
-fn leaf_two() -> click::Result<()> {
-    Ok(())
+fn leaf_two() -> click::Result<click::ClickValue> {
+    Ok(click::ClickValue::Null)
 }
 
 #[click::command(name = "nested-leaf")]
-fn nested_leaf() -> click::Result<()> {
-    Ok(())
+fn nested_leaf() -> click::Result<click::ClickValue> {
+    Ok(click::ClickValue::Null)
 }
 
 #[click::group(name = "nested", commands = [nested_leaf])]
-fn nested() -> click::Result<()> {
-    Ok(())
+fn nested() -> click::Result<click::ClickValue> {
+    Ok(click::ClickValue::Null)
 }
 
 #[click::group(name = "root", commands = [leaf_one, leaf_two], groups = [nested])]
-fn root(#[option(short, long)] verbose: bool) -> click::Result<()> {
+fn root(#[option(short, long)] verbose: bool) -> click::Result<click::ClickValue> {
     let _ = verbose;
-    Ok(())
+    Ok(click::ClickValue::Null)
 }
 
 #[test]
@@ -376,20 +523,26 @@ fn test_function_group_attribute_macro_with_attachments() {
 // The derive macro sets up the envvar attribute correctly; the parser needs
 // to be enhanced to read from environment variables when CLI args are missing.
 
-fn complete_names(_ctx: &click::Context, incomplete: &str) -> Vec<click::CompletionItem> {
-    ["alice", "bob", "charlie"]
+fn complete_names(
+    _ctx: &click::Context,
+    incomplete: &str,
+) -> Result<Vec<click::CompletionItem>, click::CompletionProviderError> {
+    Ok(["alice", "bob", "charlie"]
         .into_iter()
         .filter(|name| name.starts_with(incomplete))
         .map(click::CompletionItem::new)
-        .collect()
+        .collect())
 }
 
-fn complete_envs(_ctx: &click::Context, incomplete: &str) -> Vec<click::CompletionItem> {
-    ["HOME", "HOSTNAME", "PATH"]
+fn complete_envs(
+    _ctx: &click::Context,
+    incomplete: &str,
+) -> Result<Vec<click::CompletionItem>, click::CompletionProviderError> {
+    Ok(["HOME", "HOSTNAME", "PATH"]
         .into_iter()
         .filter(|name| name.starts_with(incomplete))
         .map(click::CompletionItem::new)
-        .collect()
+        .collect())
 }
 
 #[derive(Command)]
@@ -424,16 +577,75 @@ struct DestOptionCmd {
     alias_name: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct UpperType;
+
+impl click::TypeConverter for UpperType {
+    type Value = String;
+
+    fn name(&self) -> &str {
+        "UPPER"
+    }
+
+    fn convert(&self, value: &str) -> Result<Self::Value, String> {
+        Ok(value.to_uppercase())
+    }
+}
+
+#[derive(Command)]
+#[command(name = "custom-types")]
+struct CustomTypesCmd {
+    #[option(long, custom_type = UpperType)]
+    label: String,
+
+    #[argument(custom_type = UpperType)]
+    value: String,
+}
+
+#[test]
+fn test_explicit_custom_type_for_option_and_argument() {
+    let cmd = CustomTypesCmd::command();
+    let ctx = Arc::new(
+        cmd.make_context(
+            "custom-types",
+            vec![
+                "--label".to_string(),
+                "alpha".to_string(),
+                "beta".to_string(),
+            ],
+            None,
+        )
+        .unwrap(),
+    );
+
+    let parsed = CustomTypesCmd::from_context(&ctx).unwrap();
+    assert_eq!(parsed.label, "ALPHA");
+    assert_eq!(parsed.value, "BETA");
+    assert_eq!(
+        cmd.options[0].type_converter().descriptor().unwrap().tag(),
+        click::ParameterTypeTag::Custom
+    );
+    assert_eq!(
+        cmd.arguments[0]
+            .type_converter()
+            .descriptor()
+            .unwrap()
+            .tag(),
+        click::ParameterTypeTag::Custom
+    );
+}
+
 #[test]
 fn test_derive_option_dest_attribute() {
     let cmd = DestOptionCmd::command();
-    let ctx = cmd
-        .make_context(
+    let ctx = Arc::new(
+        cmd.make_context(
             "dest-opt",
             vec!["--actual-name".to_string(), "value".to_string()],
             None,
         )
-        .unwrap();
+        .unwrap(),
+    );
 
     let parsed = DestOptionCmd::from_context(&ctx).unwrap();
     assert_eq!(parsed.alias_name, "value");
@@ -452,8 +664,8 @@ struct TypedAdaptersCmd {
 #[test]
 fn test_derive_type_and_nargs_adapters() {
     let cmd = TypedAdaptersCmd::command();
-    let ctx = cmd
-        .make_context(
+    let ctx = Arc::new(
+        cmd.make_context(
             "typed-adapters",
             vec![
                 "--limit".to_string(),
@@ -464,7 +676,8 @@ fn test_derive_type_and_nargs_adapters() {
             ],
             None,
         )
-        .unwrap();
+        .unwrap(),
+    );
 
     let parsed = TypedAdaptersCmd::from_context(&ctx).unwrap();
     assert_eq!(parsed.limit, 5);
@@ -479,6 +692,8 @@ fn validate_even_count(value: &i64) -> std::result::Result<(), String> {
     }
 }
 
+// The derive validator contract is exactly `fn(&T)`, and this field's `T` is String.
+#[allow(clippy::ptr_arg)]
 fn validate_nonempty_name(value: &String) -> std::result::Result<(), String> {
     if value.trim().is_empty() {
         Err("Name cannot be empty".to_string())
@@ -500,13 +715,14 @@ struct ValidatedCmd {
 #[test]
 fn test_declarative_validators_success() {
     let cmd = ValidatedCmd::command();
-    let ctx = cmd
-        .make_context(
+    let ctx = Arc::new(
+        cmd.make_context(
             "validated",
             vec!["--count".to_string(), "4".to_string(), "alice".to_string()],
             None,
         )
-        .unwrap();
+        .unwrap(),
+    );
     let parsed = ValidatedCmd::from_context(&ctx).unwrap();
     assert_eq!(parsed.count, 4);
     assert_eq!(parsed.name, "alice");

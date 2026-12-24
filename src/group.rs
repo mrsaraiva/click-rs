@@ -1,3 +1,7 @@
+// Group dispatch retains the explicit thread-confined context Arc across nested
+// calls; the Arc is identity/ownership, not permission to cross threads.
+#![allow(clippy::arc_with_non_send_sync)]
+
 //! Command groups for click-rs.
 //!
 //! This module provides the [`Group`] struct, which is a command that contains
@@ -14,6 +18,7 @@
 //! use click::group::{Group, CommandLike};
 //! use click::command::Command;
 //! use click::context::Context;
+//! use click::value::ClickValue;
 //!
 //! let cli = Group::new("cli")
 //!     .help("A sample CLI application")
@@ -22,7 +27,7 @@
 //!             .help("Initialize the project")
 //!             .callback(|_ctx| {
 //!                 println!("Initializing...");
-//!                 Ok(())
+//!                 Ok(ClickValue::Null)
 //!             })
 //!             .build()
 //!     )
@@ -31,7 +36,7 @@
 //!             .help("Build the project")
 //!             .callback(|_ctx| {
 //!                 println!("Building...");
-//!                 Ok(())
+//!                 Ok(ClickValue::Null)
 //!             })
 //!             .build()
 //!     )
@@ -40,16 +45,285 @@
 //! assert_eq!(cli.list_commands().len(), 2);
 //! ```
 
-use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::argument::Argument;
 use crate::command::{Command, CommandBuilder, CommandCallback};
-use crate::context::{get_current_context, pop_context, push_context, Context, ContextBuilder};
-use crate::error::ClickError;
+use crate::context::{finish_context, Context, ContextBuilder};
+use crate::error::{CancellationStage, ClickError, ConfigurationError};
 use crate::option::ClickOption;
 use crate::parameter::Parameter;
+use crate::value::ClickValue;
+
+macro_rules! stable_id {
+    ($name:ident) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(u64);
+
+        impl $name {
+            fn next(counter: &mut u64) -> Self {
+                let value = *counter;
+                *counter = counter
+                    .checked_add(1)
+                    .expect("finished command graph identity space exhausted");
+                debug_assert_ne!(value, 0);
+                Self(value)
+            }
+
+            /// Nonzero graph-local wire value.
+            pub fn get(self) -> u64 {
+                self.0
+            }
+        }
+    };
+}
+
+stable_id!(CommandNodeId);
+stable_id!(ParameterId);
+stable_id!(RegistrationId);
+
+/// Semantic command-node kind in a finished graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandNodeKind {
+    Command,
+    Group,
+    Collection,
+}
+
+/// Semantic parameter kind in declaration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphParameterKind {
+    Option,
+    Argument,
+}
+
+/// One stable command definition descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandNodeDescriptor {
+    pub id: CommandNodeId,
+    pub kind: CommandNodeKind,
+    pub name: Option<String>,
+    pub help: Option<String>,
+}
+
+/// One stable parameter descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParameterDescriptor {
+    pub id: ParameterId,
+    pub command_id: CommandNodeId,
+    pub kind: GraphParameterKind,
+    pub name: String,
+}
+
+/// One stable parent/name registration edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistrationDescriptor {
+    pub id: RegistrationId,
+    pub parent_id: CommandNodeId,
+    pub target_id: CommandNodeId,
+    pub name: String,
+}
+
+/// Deterministic graph-local identity projection in declaration/preorder.
+#[derive(Debug, Clone)]
+pub struct CommandGraphIndex {
+    root_id: CommandNodeId,
+    nodes_by_definition: HashMap<[u8; 16], CommandNodeId>,
+    nodes: Vec<CommandNodeDescriptor>,
+    parameters: Vec<ParameterDescriptor>,
+    registrations: Vec<RegistrationDescriptor>,
+}
+
+impl PartialEq for CommandGraphIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.root_id == other.root_id
+            && self.nodes == other.nodes
+            && self.parameters == other.parameters
+            && self.registrations == other.registrations
+    }
+}
+
+impl Eq for CommandGraphIndex {}
+
+impl CommandGraphIndex {
+    pub fn root_id(&self) -> CommandNodeId {
+        self.root_id
+    }
+
+    pub fn nodes(&self) -> &[CommandNodeDescriptor] {
+        &self.nodes
+    }
+
+    pub fn parameters(&self) -> &[ParameterDescriptor] {
+        &self.parameters
+    }
+
+    pub fn registrations(&self) -> &[RegistrationDescriptor] {
+        &self.registrations
+    }
+
+    pub fn child_registrations(
+        &self,
+        parent_id: CommandNodeId,
+    ) -> impl Iterator<Item = &RegistrationDescriptor> {
+        self.registrations
+            .iter()
+            .filter(move |registration| registration.parent_id == parent_id)
+    }
+
+    pub(crate) fn node_id_for_definition(
+        &self,
+        definition_identity: [u8; 16],
+    ) -> Option<CommandNodeId> {
+        self.nodes_by_definition.get(&definition_identity).copied()
+    }
+}
+
+/// Borrowed registration supplied by a command graph node.
+pub struct CommandRegistration<'a> {
+    pub name: &'a str,
+    pub command: &'a dyn CommandLike,
+}
+
+/// Owned, pointer-free command configuration used by canonical snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSnapshotMetadata {
+    pub canonical_name: Option<String>,
+    pub help: Option<String>,
+    pub epilog: Option<String>,
+    pub short_help: Option<String>,
+    pub options_metavar: String,
+    pub add_help_option: bool,
+    pub no_args_is_help: bool,
+    pub hidden: bool,
+    pub deprecated: Option<String>,
+    pub allow_extra_args: bool,
+    pub allow_interspersed_args: bool,
+    pub ignore_unknown_options: bool,
+    pub has_command_callback: bool,
+    pub chain: Option<bool>,
+    pub invoke_without_command: Option<bool>,
+    pub subcommand_required: Option<bool>,
+    pub subcommand_metavar: Option<String>,
+    pub has_result_callback: Option<bool>,
+    pub collection_source_count: Option<u32>,
+}
+
+fn command_snapshot_metadata(command: &Command) -> CommandSnapshotMetadata {
+    CommandSnapshotMetadata {
+        canonical_name: command.name.clone(),
+        help: command.help.clone(),
+        epilog: command.epilog.clone(),
+        short_help: command.short_help.clone(),
+        options_metavar: command.options_metavar.clone(),
+        add_help_option: command.add_help_option,
+        no_args_is_help: command.no_args_is_help,
+        hidden: command.hidden,
+        deprecated: command.deprecated.clone(),
+        allow_extra_args: command.allow_extra_args,
+        allow_interspersed_args: command.allow_interspersed_args,
+        ignore_unknown_options: command.ignore_unknown_options,
+        has_command_callback: command.callback.is_some(),
+        chain: None,
+        invoke_without_command: None,
+        subcommand_required: None,
+        subcommand_metavar: None,
+        has_result_callback: None,
+        collection_source_count: None,
+    }
+}
+
+/// A resolved registered command and the arguments that remain for it.
+pub type ResolvedCommand<'a> = (&'a str, &'a dyn CommandLike, Vec<String>);
+
+type OwnedResolvedCommand<'a> = (String, &'a dyn CommandLike, Vec<String>);
+
+/// Assign stable graph-local identities by deterministic preorder.
+pub fn index_command_graph(root: &dyn CommandLike) -> CommandGraphIndex {
+    struct Indexer {
+        next_node: u64,
+        next_parameter: u64,
+        next_registration: u64,
+        nodes_by_definition: HashMap<[u8; 16], CommandNodeId>,
+        expanded: HashSet<[u8; 16]>,
+        nodes: Vec<CommandNodeDescriptor>,
+        parameters: Vec<ParameterDescriptor>,
+        registrations: Vec<RegistrationDescriptor>,
+    }
+
+    impl Indexer {
+        fn ensure_node(&mut self, command: &dyn CommandLike) -> CommandNodeId {
+            let identity = command.definition_identity();
+            if let Some(id) = self.nodes_by_definition.get(&identity) {
+                return *id;
+            }
+            let id = CommandNodeId::next(&mut self.next_node);
+            self.nodes_by_definition.insert(identity, id);
+            self.nodes.push(CommandNodeDescriptor {
+                id,
+                kind: command_node_kind(command),
+                name: command.name().map(str::to_string),
+                help: command_help(command),
+            });
+            for (parameter, kind) in command.declared_parameters() {
+                self.parameters.push(ParameterDescriptor {
+                    id: ParameterId::next(&mut self.next_parameter),
+                    command_id: id,
+                    kind,
+                    name: parameter.name().to_string(),
+                });
+            }
+            id
+        }
+
+        fn visit(&mut self, command: &dyn CommandLike) -> CommandNodeId {
+            let identity = command.definition_identity();
+            let parent_id = self.ensure_node(command);
+            if !self.expanded.insert(identity) {
+                return parent_id;
+            }
+            for registration in command.declared_registrations() {
+                let target_id = self.ensure_node(registration.command);
+                self.registrations.push(RegistrationDescriptor {
+                    id: RegistrationId::next(&mut self.next_registration),
+                    parent_id,
+                    target_id,
+                    name: registration.name.to_string(),
+                });
+                self.visit(registration.command);
+            }
+            parent_id
+        }
+    }
+
+    let mut indexer = Indexer {
+        next_node: 1,
+        next_parameter: 1,
+        next_registration: 1,
+        nodes_by_definition: HashMap::new(),
+        expanded: HashSet::new(),
+        nodes: Vec::new(),
+        parameters: Vec::new(),
+        registrations: Vec::new(),
+    };
+    let root_id = indexer.visit(root);
+    CommandGraphIndex {
+        root_id,
+        nodes_by_definition: indexer.nodes_by_definition,
+        nodes: indexer.nodes,
+        parameters: indexer.parameters,
+        registrations: indexer.registrations,
+    }
+}
+
+fn command_node_kind(command: &dyn CommandLike) -> CommandNodeKind {
+    command.command_kind()
+}
+
+fn command_help(command: &dyn CommandLike) -> Option<String> {
+    command.help_text().map(str::to_string)
+}
 
 // =============================================================================
 // CommandLike Trait
@@ -62,6 +336,28 @@ use crate::parameter::Parameter;
 pub trait CommandLike: Send + Sync {
     /// Get the name of this command.
     fn name(&self) -> Option<&str>;
+
+    /// Opaque definition identity. Its bytes are never projected; equality is
+    /// used only to recognize a shared node while assigning deterministic IDs.
+    fn definition_identity(&self) -> [u8; 16];
+
+    /// Parameters in declaration order.
+    fn declared_parameters(&self) -> Vec<(&dyn Parameter, GraphParameterKind)>;
+
+    /// Child registrations in declaration order.
+    fn declared_registrations(&self) -> Vec<CommandRegistration<'_>>;
+
+    /// Semantic node kind without trait-object downcasting.
+    fn command_kind(&self) -> CommandNodeKind;
+
+    /// Unformatted declared help text.
+    fn help_text(&self) -> Option<&str>;
+
+    /// The command declaration that owns this node's parameters and help.
+    fn declared_command(&self) -> &Command;
+
+    /// Copy exact pointer-free configuration for canonical snapshot projection.
+    fn snapshot_metadata(&self) -> CommandSnapshotMetadata;
 
     /// Create a context for executing this command.
     ///
@@ -77,8 +373,18 @@ pub trait CommandLike: Send + Sync {
         parent: Option<Arc<Context>>,
     ) -> Result<Context, ClickError>;
 
+    /// Create a context while preserving following tokens for chain dispatch.
+    fn make_chain_context(
+        &self,
+        info_name: &str,
+        args: Vec<String>,
+        parent: Option<Arc<Context>>,
+    ) -> Result<Context, ClickError> {
+        self.make_context(info_name, args, parent)
+    }
+
     /// Invoke the command with the given context.
-    fn invoke(&self, ctx: &Context) -> Result<(), ClickError>;
+    fn invoke(&self, ctx: &Arc<Context>) -> Result<ClickValue, ClickError>;
 
     /// Main entry point - make context, parse args, and invoke.
     fn main(&self, args: Vec<String>) -> Result<(), ClickError>;
@@ -94,9 +400,6 @@ pub trait CommandLike: Send + Sync {
 
     /// Get the usage line for this command.
     fn get_usage(&self, ctx: &Context) -> String;
-
-    /// Convert to Any for downcasting.
-    fn as_any(&self) -> &dyn Any;
 }
 
 // =============================================================================
@@ -108,6 +411,42 @@ impl CommandLike for Command {
         self.name.as_deref()
     }
 
+    fn definition_identity(&self) -> [u8; 16] {
+        self.definition_identity
+    }
+
+    fn declared_parameters(&self) -> Vec<(&dyn Parameter, GraphParameterKind)> {
+        self.options
+            .iter()
+            .map(|parameter| (parameter as &dyn Parameter, GraphParameterKind::Option))
+            .chain(
+                self.arguments
+                    .iter()
+                    .map(|parameter| (parameter as &dyn Parameter, GraphParameterKind::Argument)),
+            )
+            .collect()
+    }
+
+    fn declared_registrations(&self) -> Vec<CommandRegistration<'_>> {
+        Vec::new()
+    }
+
+    fn snapshot_metadata(&self) -> CommandSnapshotMetadata {
+        command_snapshot_metadata(self)
+    }
+
+    fn command_kind(&self) -> CommandNodeKind {
+        CommandNodeKind::Command
+    }
+
+    fn help_text(&self) -> Option<&str> {
+        self.help.as_deref()
+    }
+
+    fn declared_command(&self) -> &Command {
+        self
+    }
+
     fn make_context(
         &self,
         info_name: &str,
@@ -117,7 +456,26 @@ impl CommandLike for Command {
         Command::make_context(self, info_name, args, parent)
     }
 
-    fn invoke(&self, ctx: &Context) -> Result<(), ClickError> {
+    fn make_chain_context(
+        &self,
+        info_name: &str,
+        args: Vec<String>,
+        parent: Option<Arc<Context>>,
+    ) -> Result<Context, ClickError> {
+        let mut builder = ContextBuilder::new()
+            .info_name(info_name)
+            .allow_extra_args(true)
+            .allow_interspersed_args(false);
+        if let Some(parent) = parent {
+            builder = builder.parent(parent);
+        }
+        let mut context = builder.build();
+        context.record_render_target(self.definition_identity(), self.get_usage(&context));
+        self.parse_args(&mut context, args)?;
+        Ok(context)
+    }
+
+    fn invoke(&self, ctx: &Arc<Context>) -> Result<ClickValue, ClickError> {
         Command::invoke(self, ctx)
     }
 
@@ -140,10 +498,6 @@ impl CommandLike for Command {
     fn get_usage(&self, ctx: &Context) -> String {
         Command::get_usage(self, ctx)
     }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 // =============================================================================
@@ -156,7 +510,7 @@ impl CommandLike for Command {
 /// subcommand invocations. In chain mode, this will contain values from
 /// all chained commands; otherwise, it will contain a single value.
 pub type ResultCallback =
-    Box<dyn Fn(&Context, Vec<Box<dyn Any + Send + Sync>>) -> Result<(), ClickError> + Send + Sync>;
+    Box<dyn Fn(&Context, Vec<ClickValue>) -> Result<ClickValue, ClickError> + Send + Sync>;
 
 // =============================================================================
 // Group Struct
@@ -179,13 +533,14 @@ pub type ResultCallback =
 /// ```
 /// use click::group::Group;
 /// use click::command::Command;
+/// use click::value::ClickValue;
 ///
 /// let cli = Group::new("myapp")
 ///     .help("My application")
 ///     .invoke_without_command(true)
 ///     .callback(|_ctx| {
 ///         println!("No subcommand provided");
-///         Ok(())
+///         Ok(ClickValue::Null)
 ///     })
 ///     .command(
 ///         Command::new("hello")
@@ -200,6 +555,9 @@ pub struct Group {
 
     /// Registered subcommands (name -> Command or Group).
     pub commands: HashMap<String, Arc<dyn CommandLike>>,
+
+    /// Registration names in builder declaration order.
+    command_order: Vec<String>,
 
     /// Alias metadata for commands registered through the Group/GroupBuilder APIs.
     ///
@@ -251,6 +609,7 @@ impl Default for Group {
         Self {
             command: Command::default(),
             commands: HashMap::new(),
+            command_order: Vec::new(),
             command_ids_by_name: HashMap::new(),
             command_aliases_by_id: HashMap::new(),
             next_command_id: 0,
@@ -319,6 +678,10 @@ impl Group {
 
         let Some(name) = cmd_name else { return };
 
+        if !self.commands.contains_key(&name) {
+            self.command_order.push(name.clone());
+        }
+
         // If we're replacing an existing name, unlink it from prior alias metadata.
         if let Some(old_id) = self.command_ids_by_name.get(&name).copied() {
             if let Some(names) = self.command_aliases_by_id.get_mut(&old_id) {
@@ -344,7 +707,7 @@ impl Group {
         self.command_ids_by_name.insert(name.clone(), id);
         self.command_aliases_by_id
             .entry(id)
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(name.clone());
 
         // Keep alias lists deterministic.
@@ -380,10 +743,8 @@ impl Group {
     /// This is useful when you need both the registered key and the canonical name
     /// stored inside the command itself (`command.name()`).
     pub fn list_command_entries(&self) -> Vec<(String, &dyn CommandLike)> {
-        let mut names: Vec<&String> = self.commands.keys().collect();
-        names.sort();
-        names
-            .into_iter()
+        self.command_order
+            .iter()
             .filter_map(|name| {
                 self.commands
                     .get(name)
@@ -413,7 +774,7 @@ impl Group {
         out
     }
 
-    /// List all subcommand names (sorted alphabetically).
+    /// List all subcommand names in declaration order.
     ///
     /// # Example
     ///
@@ -428,12 +789,10 @@ impl Group {
     ///     .build();
     ///
     /// let commands = group.list_commands();
-    /// assert_eq!(commands, vec!["build", "deploy", "init"]);
+    /// assert_eq!(commands, vec!["build", "init", "deploy"]);
     /// ```
     pub fn list_commands(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self.commands.keys().map(|s| s.as_str()).collect();
-        names.sort();
-        names
+        self.command_order.iter().map(String::as_str).collect()
     }
 
     /// Resolve a command from arguments.
@@ -449,7 +808,7 @@ impl Group {
         &'a self,
         ctx: &Context,
         args: &[String],
-    ) -> Result<Option<(&'a str, &'a dyn CommandLike, Vec<String>)>, ClickError> {
+    ) -> Result<Option<ResolvedCommand<'a>>, ClickError> {
         if args.is_empty() {
             return Ok(None);
         }
@@ -458,13 +817,8 @@ impl Group {
         let remaining = args[1..].to_vec();
 
         // Try to find the command
-        if let Some(cmd) = self.commands.get(cmd_name) {
-            // Find the key that matches (for returning &str with correct lifetime)
-            for (key, _) in &self.commands {
-                if key == cmd_name {
-                    return Ok(Some((key.as_str(), cmd.as_ref(), remaining)));
-                }
-            }
+        if let Some((key, cmd)) = self.commands.get_key_value(cmd_name) {
+            return Ok(Some((key.as_str(), cmd.as_ref(), remaining)));
         }
 
         // Command not found
@@ -609,6 +963,48 @@ impl CommandLike for Group {
         self.command.name.as_deref()
     }
 
+    fn definition_identity(&self) -> [u8; 16] {
+        self.command.definition_identity
+    }
+
+    fn declared_parameters(&self) -> Vec<(&dyn Parameter, GraphParameterKind)> {
+        self.command.declared_parameters()
+    }
+
+    fn declared_registrations(&self) -> Vec<CommandRegistration<'_>> {
+        self.command_order
+            .iter()
+            .filter_map(|name| {
+                self.commands.get(name).map(|command| CommandRegistration {
+                    name,
+                    command: command.as_ref(),
+                })
+            })
+            .collect()
+    }
+
+    fn snapshot_metadata(&self) -> CommandSnapshotMetadata {
+        let mut metadata = command_snapshot_metadata(&self.command);
+        metadata.chain = Some(self.chain);
+        metadata.invoke_without_command = Some(self.invoke_without_command);
+        metadata.subcommand_required = Some(self.subcommand_required);
+        metadata.subcommand_metavar = Some(self.subcommand_metavar.clone());
+        metadata.has_result_callback = Some(self.result_callback.is_some());
+        metadata
+    }
+
+    fn command_kind(&self) -> CommandNodeKind {
+        CommandNodeKind::Group
+    }
+
+    fn help_text(&self) -> Option<&str> {
+        self.command.help.as_deref()
+    }
+
+    fn declared_command(&self) -> &Command {
+        &self.command
+    }
+
     fn make_context(
         &self,
         info_name: &str,
@@ -626,6 +1022,7 @@ impl CommandLike for Group {
         }
 
         let mut ctx = builder.build();
+        ctx.record_render_target(self.definition_identity(), self.get_usage(&ctx));
 
         // Parse the group's own arguments
         self.command.parse_args(&mut ctx, args)?;
@@ -633,23 +1030,43 @@ impl CommandLike for Group {
         Ok(ctx)
     }
 
-    fn invoke(&self, ctx: &Context) -> Result<(), ClickError> {
+    fn invoke(&self, ctx: &Arc<Context>) -> Result<ClickValue, ClickError> {
         // Get the remaining args after parsing group options
         let args = ctx.args().to_vec();
 
         // Helper function to process results through result_callback
         let process_result = |result_callback: &Option<ResultCallback>,
                               ctx: &Context,
-                              results: Vec<Box<dyn Any + Send + Sync>>|
-         -> Result<(), ClickError> {
+                              results: Vec<ClickValue>,
+                              fallback: ClickValue|
+         -> Result<ClickValue, ClickError> {
             if let Some(ref callback) = result_callback {
-                callback(ctx, results)?;
+                ctx.check_cancellation(CancellationStage::BeforeCallback)?;
+                let transaction = ctx.output().begin_transaction();
+                let callback_result = callback(ctx, results);
+                ctx.check_cancellation(CancellationStage::AfterCallback)?;
+                let value = match callback_result {
+                    Ok(value) => value,
+                    Err(error @ ClickError::Exit { .. }) => {
+                        transaction.commit();
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if value.is_unset() {
+                    return Err(ClickError::usage(
+                        "result callbacks must not return ClickValue::Unset",
+                    ));
+                }
+                transaction.commit();
+                Ok(value)
+            } else {
+                Ok(fallback)
             }
-            Ok(())
         };
 
-        // Get the parent context Arc from the thread-local stack for proper inheritance
-        let parent_arc = get_current_context();
+        // Child contexts inherit from the exact Arc supplied to this invocation.
+        let parent_arc = Some(Arc::clone(ctx));
 
         // Resolve first subcommand to check if there's any
         let resolved = self.resolve_command(ctx, &args)?;
@@ -657,25 +1074,29 @@ impl CommandLike for Group {
         if resolved.is_none() {
             // No subcommand provided
             if self.invoke_without_command {
-                // Invoke group callback and process result
-                let group_result = self.command.invoke(ctx);
-                if group_result.is_ok() {
-                    // For invoke_without_command, result is empty list in chain mode
-                    // or the group's return value (which we don't capture) otherwise
-                    let results: Vec<Box<dyn Any + Send + Sync>> = if self.chain {
-                        Vec::new()
-                    } else {
-                        // In non-chain mode, we pass an empty result since Rust callbacks
-                        // return Result<(), ClickError> not arbitrary values
-                        Vec::new()
-                    };
-                    process_result(&self.result_callback, ctx, results)?;
+                let group_result = self.command.invoke(ctx)?;
+                if self.chain {
+                    return process_result(
+                        &self.result_callback,
+                        ctx.as_ref(),
+                        Vec::new(),
+                        ClickValue::List(Vec::new()),
+                    );
                 }
-                return group_result;
+                return process_result(
+                    &self.result_callback,
+                    ctx.as_ref(),
+                    vec![group_result.clone()],
+                    group_result,
+                );
             } else if self.subcommand_required && !ctx.resilient_parsing() {
                 return Err(ClickError::usage("Missing command."));
             } else {
-                return Ok(());
+                return Ok(if self.chain {
+                    ClickValue::List(Vec::new())
+                } else {
+                    ClickValue::Null
+                });
             }
         }
 
@@ -683,6 +1104,11 @@ impl CommandLike for Group {
         if !self.chain {
             // Non-chain mode: invoke single subcommand
             let (cmd_name, cmd, remaining) = resolved.unwrap();
+            ctx.record_render_registration(
+                self.definition_identity(),
+                cmd.definition_identity(),
+                cmd_name.to_owned(),
+            );
 
             // Note: Setting invoked_subcommand requires interior mutability in Context.
             // The Context struct uses RefCell for close_callbacks but not for invoked_subcommand.
@@ -698,39 +1124,48 @@ impl CommandLike for Group {
             // subcommand's own parsing: mirror Command::main and render THAT
             // subcommand's help with its full command path, instead of letting
             // the exit bubble up and terminate silently.
-            let sub_ctx = match cmd.make_context(cmd_name, remaining, parent_arc) {
+            let sub_ctx = match cmd.make_context(cmd_name, remaining, parent_arc.clone()) {
                 Ok(sub_ctx) => sub_ctx,
                 Err(ClickError::Exit { code: 0 }) => {
                     let help_ctx = ContextBuilder::new()
                         .info_name(format!("{} {}", ctx.command_path(), cmd_name))
                         .build();
+                    help_ctx
+                        .record_render_target(cmd.definition_identity(), cmd.get_usage(&help_ctx));
+                    ctx.record_help_target_context(cmd.definition_identity(), &help_ctx);
+                    ctx.record_render_registration(
+                        self.definition_identity(),
+                        cmd.definition_identity(),
+                        cmd_name.to_owned(),
+                    );
                     let help_text = if let Some(renderer) = ctx.help_renderer() {
                         renderer(cmd, &help_ctx)
                     } else {
                         cmd.get_help(&help_ctx)
                     };
-                    println!("{}", help_text);
-                    return Ok(());
+                    return Err(ClickError::HelpRequested { help: help_text });
                 }
                 Err(e) => return Err(e),
             };
 
             // Push and invoke subcommand
             let sub_ctx_arc = Arc::new(sub_ctx);
-            push_context(Arc::clone(&sub_ctx_arc));
-            let result = cmd.invoke(&sub_ctx_arc);
-            pop_context();
+            let scope = crate::context::enter_context(Arc::clone(&sub_ctx_arc));
+            let result = match finish_context(scope, cmd.invoke(&sub_ctx_arc)) {
+                Ok(result) => result,
+                Err(error @ ClickError::HelpRequested { .. }) => {
+                    ctx.record_help_target_context(cmd.definition_identity(), &sub_ctx_arc);
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
 
-            // Close subcommand context
-            sub_ctx_arc.close();
-
-            // Process result callback if set
-            if result.is_ok() {
-                // In non-chain mode, result is a single value (empty since we don't capture return)
-                process_result(&self.result_callback, ctx, Vec::new())?;
-            }
-
-            result
+            process_result(
+                &self.result_callback,
+                ctx.as_ref(),
+                vec![result.clone()],
+                result,
+            )
         } else {
             // Chain mode: invoke multiple subcommands in sequence
             // Note: In Python Click, invoked_subcommand is set to "*" in chain mode
@@ -748,57 +1183,40 @@ impl CommandLike for Group {
                 let resolved = self.resolve_command(ctx, &remaining_args)?;
                 match resolved {
                     Some((cmd_name, cmd, rest)) => {
-                        // In chain mode, subcommands allow extra args and no interspersed args
-                        // so remaining tokens are passed to the next command resolution.
-                        // We create the context with chain mode settings, overriding the command's defaults.
-                        let mut sub_ctx = ContextBuilder::new()
-                            .info_name(cmd_name)
-                            .allow_extra_args(true) // Chain mode: allow extra args for next cmd
-                            .allow_interspersed_args(false) // Chain mode: no interspersed
-                            .parent(
-                                parent_arc
-                                    .clone()
-                                    .unwrap_or_else(|| Arc::new(Context::default())),
-                            )
-                            .build();
-
-                        // Parse args using the command (this populates the context).
-                        // Exit{0} = an eager --help fired for this chain member:
-                        // render its help (full path) instead of a silent exit.
-                        let parse_result =
-                            if let Some(command) = cmd.as_any().downcast_ref::<Command>() {
-                                command.parse_args(&mut sub_ctx, rest)
-                            } else if let Some(group) = cmd.as_any().downcast_ref::<Group>() {
-                                // For nested groups, use make_context which handles group-specific parsing
-                                group.make_context(cmd_name, rest, parent_arc.clone()).map(
-                                    |nested_ctx| {
-                                        sub_ctx = nested_ctx;
-                                    },
-                                )
-                            } else {
-                                // Fallback: use make_context (may error on extra args)
-                                cmd.make_context(cmd_name, rest, parent_arc.clone()).map(
-                                    |fallback_ctx| {
-                                        sub_ctx = fallback_ctx;
-                                    },
-                                )
+                        ctx.record_render_registration(
+                            self.definition_identity(),
+                            cmd.definition_identity(),
+                            cmd_name.to_owned(),
+                        );
+                        let sub_ctx =
+                            match cmd.make_chain_context(cmd_name, rest, parent_arc.clone()) {
+                                Ok(context) => context,
+                                Err(ClickError::Exit { code: 0 }) => {
+                                    let help_ctx = ContextBuilder::new()
+                                        .info_name(format!("{} {}", ctx.command_path(), cmd_name))
+                                        .build();
+                                    help_ctx.record_render_target(
+                                        cmd.definition_identity(),
+                                        cmd.get_usage(&help_ctx),
+                                    );
+                                    ctx.record_help_target_context(
+                                        cmd.definition_identity(),
+                                        &help_ctx,
+                                    );
+                                    ctx.record_render_registration(
+                                        self.definition_identity(),
+                                        cmd.definition_identity(),
+                                        cmd_name.to_owned(),
+                                    );
+                                    let help_text = if let Some(renderer) = ctx.help_renderer() {
+                                        renderer(cmd, &help_ctx)
+                                    } else {
+                                        cmd.get_help(&help_ctx)
+                                    };
+                                    return Err(ClickError::HelpRequested { help: help_text });
+                                }
+                                Err(e) => return Err(e),
                             };
-                        match parse_result {
-                            Ok(()) => {}
-                            Err(ClickError::Exit { code: 0 }) => {
-                                let help_ctx = ContextBuilder::new()
-                                    .info_name(format!("{} {}", ctx.command_path(), cmd_name))
-                                    .build();
-                                let help_text = if let Some(renderer) = ctx.help_renderer() {
-                                    renderer(cmd, &help_ctx)
-                                } else {
-                                    cmd.get_help(&help_ctx)
-                                };
-                                println!("{}", help_text);
-                                return Ok(());
-                            }
-                            Err(e) => return Err(e),
-                        }
 
                         // The subcommand's unparsed args become input for next command
                         remaining_args = sub_ctx.args().to_vec();
@@ -825,25 +1243,29 @@ impl CommandLike for Group {
             }
 
             // Invoke all subcommands and collect results
-            let mut results: Vec<Box<dyn Any + Send + Sync>> = Vec::new();
-            for (sub_ctx_arc, cmd) in contexts {
-                push_context(Arc::clone(&sub_ctx_arc));
-                let result = cmd.invoke(&sub_ctx_arc);
-                pop_context();
-                sub_ctx_arc.close();
-
-                // If any subcommand fails, propagate the error
-                result?;
-
-                // We don't capture return values since Rust callbacks return Result<(), ClickError>
-                // In a more advanced implementation, callbacks could return arbitrary values
-                results.push(Box::new(()));
+            let mut results: Vec<ClickValue> = Vec::new();
+            for (index, (sub_ctx_arc, cmd)) in contexts.into_iter().enumerate() {
+                if index != 0 {
+                    ctx.check_cancellation(CancellationStage::BetweenChainCommands)?;
+                }
+                let scope = crate::context::enter_context(Arc::clone(&sub_ctx_arc));
+                let result = match finish_context(scope, cmd.invoke(&sub_ctx_arc)) {
+                    Ok(result) => result,
+                    Err(error @ ClickError::HelpRequested { .. }) => {
+                        ctx.record_help_target_context(cmd.definition_identity(), &sub_ctx_arc);
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                };
+                results.push(result);
             }
 
-            // Process result callback with collected results
-            process_result(&self.result_callback, ctx, results)?;
-
-            Ok(())
+            process_result(
+                &self.result_callback,
+                ctx.as_ref(),
+                results.clone(),
+                ClickValue::List(results),
+            )
         }
     }
 
@@ -864,19 +1286,9 @@ impl CommandLike for Group {
             Ok(ctx) => {
                 let ctx = Arc::new(ctx);
 
-                // Push context onto thread-local stack
-                push_context(Arc::clone(&ctx));
-
-                // Invoke the group
+                let scope = crate::context::enter_context(Arc::clone(&ctx));
                 let result = self.invoke(&ctx);
-
-                // Pop context
-                pop_context();
-
-                // Run close callbacks
-                ctx.close();
-
-                result
+                finish_context(scope, result).map(|_| ())
             }
             Err(ClickError::Exit { code: 0 }) => {
                 // Help or version (or other eager exits) was requested.
@@ -914,10 +1326,6 @@ impl CommandLike for Group {
 
     fn get_usage(&self, ctx: &Context) -> String {
         self.get_usage_with_subcommand(ctx)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }
 
@@ -988,7 +1396,7 @@ impl CommandCollection {
         &'a self,
         ctx: &Context,
         args: &[String],
-    ) -> Result<Option<(String, &'a dyn CommandLike, Vec<String>)>, ClickError> {
+    ) -> Result<Option<OwnedResolvedCommand<'a>>, ClickError> {
         if args.is_empty() {
             return Ok(None);
         }
@@ -1129,6 +1537,46 @@ impl CommandLike for CommandCollection {
         self.base.command.name.as_deref()
     }
 
+    fn definition_identity(&self) -> [u8; 16] {
+        self.base.command.definition_identity
+    }
+
+    fn declared_parameters(&self) -> Vec<(&dyn Parameter, GraphParameterKind)> {
+        self.base.command.declared_parameters()
+    }
+
+    fn declared_registrations(&self) -> Vec<CommandRegistration<'_>> {
+        let mut seen = HashSet::new();
+        let mut registrations = Vec::new();
+        for group in std::iter::once(&self.base).chain(self.sources.iter()) {
+            for registration in group.declared_registrations() {
+                if seen.insert(registration.name.to_string()) {
+                    registrations.push(registration);
+                }
+            }
+        }
+        registrations
+    }
+
+    fn snapshot_metadata(&self) -> CommandSnapshotMetadata {
+        let mut metadata = self.base.snapshot_metadata();
+        metadata.collection_source_count =
+            Some(u32::try_from(self.sources.len()).expect("collection source count exceeds u32"));
+        metadata
+    }
+
+    fn command_kind(&self) -> CommandNodeKind {
+        CommandNodeKind::Collection
+    }
+
+    fn help_text(&self) -> Option<&str> {
+        self.base.command.help.as_deref()
+    }
+
+    fn declared_command(&self) -> &Command {
+        &self.base.command
+    }
+
     fn make_context(
         &self,
         info_name: &str,
@@ -1145,60 +1593,123 @@ impl CommandLike for CommandCollection {
         }
 
         let mut ctx = builder.build();
+        ctx.record_render_target(self.definition_identity(), self.get_usage(&ctx));
         self.base.command.parse_args(&mut ctx, args)?;
         Ok(ctx)
     }
 
-    fn invoke(&self, ctx: &Context) -> Result<(), ClickError> {
+    fn invoke(&self, ctx: &Arc<Context>) -> Result<ClickValue, ClickError> {
         let args = ctx.args().to_vec();
 
         let process_result = |result_callback: &Option<ResultCallback>,
                               ctx: &Context,
-                              results: Vec<Box<dyn Any + Send + Sync>>|
-         -> Result<(), ClickError> {
+                              results: Vec<ClickValue>,
+                              fallback: ClickValue|
+         -> Result<ClickValue, ClickError> {
             if let Some(ref callback) = result_callback {
-                callback(ctx, results)?;
+                ctx.check_cancellation(CancellationStage::BeforeCallback)?;
+                let transaction = ctx.output().begin_transaction();
+                let callback_result = callback(ctx, results);
+                ctx.check_cancellation(CancellationStage::AfterCallback)?;
+                let value = match callback_result {
+                    Ok(value) => value,
+                    Err(error @ ClickError::Exit { .. }) => {
+                        transaction.commit();
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if value.is_unset() {
+                    return Err(ClickError::usage(
+                        "result callbacks must not return ClickValue::Unset",
+                    ));
+                }
+                transaction.commit();
+                Ok(value)
+            } else {
+                Ok(fallback)
             }
-            Ok(())
         };
 
-        let parent_arc = get_current_context();
+        let parent_arc = Some(Arc::clone(ctx));
         let resolved = self.resolve_command(ctx, &args)?;
 
         if resolved.is_none() {
             if self.base.invoke_without_command {
-                let group_result = self.base.command.invoke(ctx);
-                if group_result.is_ok() {
-                    process_result(&self.base.result_callback, ctx, Vec::new())?;
+                let group_result = self.base.command.invoke(ctx)?;
+                if self.base.chain {
+                    return process_result(
+                        &self.base.result_callback,
+                        ctx.as_ref(),
+                        Vec::new(),
+                        ClickValue::List(Vec::new()),
+                    );
                 }
-                return group_result;
+                return process_result(
+                    &self.base.result_callback,
+                    ctx.as_ref(),
+                    vec![group_result.clone()],
+                    group_result,
+                );
             } else if self.base.subcommand_required && !ctx.resilient_parsing() {
                 return Err(ClickError::usage("Missing command."));
             } else {
-                return Ok(());
+                return Ok(ClickValue::Null);
             }
         }
 
         if !self.base.chain {
             let (cmd_name, cmd, remaining) = resolved.unwrap();
+            ctx.record_render_registration(
+                self.definition_identity(),
+                cmd.definition_identity(),
+                cmd_name.to_owned(),
+            );
 
             if self.base.command.callback.is_some() {
                 self.base.command.invoke(ctx)?;
             }
 
-            let sub_ctx = cmd.make_context(&cmd_name, remaining, parent_arc)?;
+            let sub_ctx = match cmd.make_context(&cmd_name, remaining, parent_arc.clone()) {
+                Ok(sub_ctx) => sub_ctx,
+                Err(ClickError::Exit { code: 0 }) => {
+                    let help_ctx = ContextBuilder::new()
+                        .info_name(format!("{} {}", ctx.command_path(), cmd_name))
+                        .build();
+                    help_ctx
+                        .record_render_target(cmd.definition_identity(), cmd.get_usage(&help_ctx));
+                    ctx.record_help_target_context(cmd.definition_identity(), &help_ctx);
+                    ctx.record_render_registration(
+                        self.definition_identity(),
+                        cmd.definition_identity(),
+                        cmd_name.clone(),
+                    );
+                    let help_text = if let Some(renderer) = ctx.help_renderer() {
+                        renderer(cmd, &help_ctx)
+                    } else {
+                        cmd.get_help(&help_ctx)
+                    };
+                    return Err(ClickError::HelpRequested { help: help_text });
+                }
+                Err(error) => return Err(error),
+            };
 
             let sub_ctx_arc = Arc::new(sub_ctx);
-            push_context(Arc::clone(&sub_ctx_arc));
-            let result = cmd.invoke(&sub_ctx_arc);
-            pop_context();
-            sub_ctx_arc.close();
-
-            if result.is_ok() {
-                process_result(&self.base.result_callback, ctx, Vec::new())?;
-            }
-
-            result
+            let scope = crate::context::enter_context(Arc::clone(&sub_ctx_arc));
+            let result = match finish_context(scope, cmd.invoke(&sub_ctx_arc)) {
+                Ok(result) => result,
+                Err(error @ ClickError::HelpRequested { .. }) => {
+                    ctx.record_help_target_context(cmd.definition_identity(), &sub_ctx_arc);
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            process_result(
+                &self.base.result_callback,
+                ctx.as_ref(),
+                vec![result.clone()],
+                result,
+            )
         } else {
             if self.base.command.callback.is_some() {
                 self.base.command.invoke(ctx)?;
@@ -1211,29 +1722,40 @@ impl CommandLike for CommandCollection {
                 let resolved = self.resolve_command(ctx, &remaining_args)?;
                 match resolved {
                     Some((cmd_name, cmd, rest)) => {
-                        let mut sub_ctx = ContextBuilder::new()
-                            .info_name(&cmd_name)
-                            .allow_extra_args(true)
-                            .allow_interspersed_args(false)
-                            .parent(
-                                parent_arc
-                                    .clone()
-                                    .unwrap_or_else(|| Arc::new(Context::default())),
-                            )
-                            .build();
-
-                        if let Some(command) = cmd.as_any().downcast_ref::<Command>() {
-                            command.parse_args(&mut sub_ctx, rest)?;
-                        } else if let Some(group) = cmd.as_any().downcast_ref::<Group>() {
-                            sub_ctx = group.make_context(&cmd_name, rest, parent_arc.clone())?;
-                        } else if let Some(collection) =
-                            cmd.as_any().downcast_ref::<CommandCollection>()
-                        {
-                            sub_ctx =
-                                collection.make_context(&cmd_name, rest, parent_arc.clone())?;
-                        } else {
-                            sub_ctx = cmd.make_context(&cmd_name, rest, parent_arc.clone())?;
-                        }
+                        ctx.record_render_registration(
+                            self.definition_identity(),
+                            cmd.definition_identity(),
+                            cmd_name.to_owned(),
+                        );
+                        let sub_ctx =
+                            match cmd.make_chain_context(&cmd_name, rest, parent_arc.clone()) {
+                                Ok(sub_ctx) => sub_ctx,
+                                Err(ClickError::Exit { code: 0 }) => {
+                                    let help_ctx = ContextBuilder::new()
+                                        .info_name(format!("{} {}", ctx.command_path(), cmd_name))
+                                        .build();
+                                    help_ctx.record_render_target(
+                                        cmd.definition_identity(),
+                                        cmd.get_usage(&help_ctx),
+                                    );
+                                    ctx.record_help_target_context(
+                                        cmd.definition_identity(),
+                                        &help_ctx,
+                                    );
+                                    ctx.record_render_registration(
+                                        self.definition_identity(),
+                                        cmd.definition_identity(),
+                                        cmd_name.clone(),
+                                    );
+                                    let help_text = if let Some(renderer) = ctx.help_renderer() {
+                                        renderer(cmd, &help_ctx)
+                                    } else {
+                                        cmd.get_help(&help_ctx)
+                                    };
+                                    return Err(ClickError::HelpRequested { help: help_text });
+                                }
+                                Err(error) => return Err(error),
+                            };
 
                         remaining_args = sub_ctx.args().to_vec();
                         contexts.push((Arc::new(sub_ctx), cmd));
@@ -1253,18 +1775,28 @@ impl CommandLike for CommandCollection {
                 }
             }
 
-            let mut results: Vec<Box<dyn Any + Send + Sync>> = Vec::new();
-            for (sub_ctx_arc, cmd) in contexts {
-                push_context(Arc::clone(&sub_ctx_arc));
-                let result = cmd.invoke(&sub_ctx_arc);
-                pop_context();
-                sub_ctx_arc.close();
-                result?;
-                results.push(Box::new(()));
+            let mut results: Vec<ClickValue> = Vec::new();
+            for (index, (sub_ctx_arc, cmd)) in contexts.into_iter().enumerate() {
+                if index != 0 {
+                    ctx.check_cancellation(CancellationStage::BetweenChainCommands)?;
+                }
+                let scope = crate::context::enter_context(Arc::clone(&sub_ctx_arc));
+                match finish_context(scope, cmd.invoke(&sub_ctx_arc)) {
+                    Ok(result) => results.push(result),
+                    Err(error @ ClickError::HelpRequested { .. }) => {
+                        ctx.record_help_target_context(cmd.definition_identity(), &sub_ctx_arc);
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
 
-            process_result(&self.base.result_callback, ctx, results)?;
-            Ok(())
+            process_result(
+                &self.base.result_callback,
+                ctx.as_ref(),
+                results.clone(),
+                ClickValue::List(results),
+            )
         }
     }
 
@@ -1285,11 +1817,9 @@ impl CommandLike for CommandCollection {
             Ok(ctx) => {
                 let ctx = Arc::new(ctx);
 
-                push_context(Arc::clone(&ctx));
+                let scope = crate::context::enter_context(Arc::clone(&ctx));
                 let result = self.invoke(&ctx);
-                pop_context();
-                ctx.close();
-                result
+                finish_context(scope, result).map(|_| ())
             }
             Err(ClickError::Exit { code: 0 }) => {
                 // Help or version (or other eager exits) was requested.
@@ -1326,9 +1856,85 @@ impl CommandLike for CommandCollection {
     fn get_usage(&self, ctx: &Context) -> String {
         self.get_usage_with_subcommand(ctx)
     }
+}
 
-    fn as_any(&self) -> &dyn Any {
-        self
+/// Owned configuration applied atomically to a [`GroupBuilder`].
+#[derive(Clone)]
+pub struct GroupConfig {
+    pub help: Option<String>,
+    pub epilog: Option<String>,
+    pub short_help: Option<String>,
+    pub hidden: bool,
+    pub deprecated: Option<String>,
+    pub add_help_option: bool,
+    pub help_option: Option<ClickOption>,
+    pub no_args_is_help: Option<bool>,
+    pub chain: bool,
+    pub invoke_without_command: bool,
+    pub subcommand_required: Option<bool>,
+    pub subcommand_metavar: Option<String>,
+}
+
+impl Default for GroupConfig {
+    fn default() -> Self {
+        Self {
+            help: None,
+            epilog: None,
+            short_help: None,
+            hidden: false,
+            deprecated: None,
+            add_help_option: true,
+            help_option: None,
+            no_args_is_help: None,
+            chain: false,
+            invoke_without_command: false,
+            subcommand_required: None,
+            subcommand_metavar: None,
+        }
+    }
+}
+
+impl GroupConfig {
+    /// Validate the whole DTO before mutating a builder.
+    pub fn validate(&self) -> Result<(), ConfigurationError> {
+        for (field, value) in [
+            ("help", self.help.as_deref()),
+            ("epilog", self.epilog.as_deref()),
+            ("short_help", self.short_help.as_deref()),
+            ("deprecated", self.deprecated.as_deref()),
+            ("subcommand_metavar", self.subcommand_metavar.as_deref()),
+        ] {
+            if value.is_some_and(|value| value.contains('\0')) {
+                return Err(ConfigurationError::ContainsNul { field });
+            }
+        }
+        if !self.add_help_option && self.help_option.is_some() {
+            return Err(ConfigurationError::Conflict {
+                first: "add_help_option",
+                second: "help_option",
+                reason: "a custom help option requires help-option generation",
+            });
+        }
+        if self.invoke_without_command && self.subcommand_required == Some(true) {
+            return Err(ConfigurationError::Conflict {
+                first: "invoke_without_command",
+                second: "subcommand_required",
+                reason: "a command cannot both be optional and required",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Owned configuration for a collection's base group.
+#[derive(Clone, Default)]
+pub struct CollectionConfig {
+    pub base: GroupConfig,
+}
+
+impl CollectionConfig {
+    pub fn validate(&self) -> Result<(), ConfigurationError> {
+        self.base.validate()
     }
 }
 
@@ -1344,6 +1950,13 @@ impl CommandCollectionBuilder {
             base: GroupBuilder::new(name),
             sources: Vec::new(),
         }
+    }
+
+    /// Validate and atomically replace the collection's base-group settings.
+    pub fn apply_config(mut self, config: CollectionConfig) -> Result<Self, ConfigurationError> {
+        config.validate()?;
+        self.base = self.base.apply_config(config.base)?;
+        Ok(self)
     }
 
     /// Add a source group.
@@ -1382,12 +1995,13 @@ impl CommandCollectionBuilder {
 /// ```
 /// use click::group::Group;
 /// use click::command::Command;
+/// use click::value::ClickValue;
 ///
 /// let group = Group::new("cli")
 ///     .help("My CLI application")
 ///     .callback(|_ctx| {
 ///         println!("Group callback");
-///         Ok(())
+///         Ok(ClickValue::Null)
 ///     })
 ///     .invoke_without_command(true)
 ///     .command(Command::new("hello").build())
@@ -1404,6 +2018,7 @@ pub struct GroupBuilder {
     hidden: bool,
     deprecated: Option<String>,
     commands: HashMap<String, Arc<dyn CommandLike>>,
+    command_order: Vec<String>,
     command_ids_by_name: HashMap<String, usize>,
     command_aliases_by_id: HashMap<usize, Vec<String>>,
     next_command_id: usize,
@@ -1431,6 +2046,7 @@ impl GroupBuilder {
             hidden: false,
             deprecated: None,
             commands: HashMap::new(),
+            command_order: Vec::new(),
             command_ids_by_name: HashMap::new(),
             command_aliases_by_id: HashMap::new(),
             next_command_id: 0,
@@ -1445,6 +2061,24 @@ impl GroupBuilder {
         }
     }
 
+    /// Validate and atomically replace every externally configurable group setting.
+    pub fn apply_config(mut self, config: GroupConfig) -> Result<Self, ConfigurationError> {
+        config.validate()?;
+        self.help = config.help;
+        self.epilog = config.epilog;
+        self.short_help = config.short_help;
+        self.hidden = config.hidden;
+        self.deprecated = config.deprecated;
+        self.add_help_option = config.add_help_option;
+        self.help_option = config.help_option;
+        self.no_args_is_help = config.no_args_is_help;
+        self.chain = config.chain;
+        self.invoke_without_command = config.invoke_without_command;
+        self.subcommand_required = config.subcommand_required;
+        self.subcommand_metavar = config.subcommand_metavar;
+        Ok(self)
+    }
+
     // -------------------------------------------------------------------------
     // Inherited from Command
     // -------------------------------------------------------------------------
@@ -1455,7 +2089,7 @@ impl GroupBuilder {
     /// `invoke_without_command` is true and no subcommand is given).
     pub fn callback<F>(mut self, f: F) -> Self
     where
-        F: Fn(&Context) -> Result<(), ClickError> + Send + Sync + 'static,
+        F: Fn(&Arc<Context>) -> Result<ClickValue, ClickError> + Send + Sync + 'static,
     {
         self.callback = Some(Box::new(f));
         self
@@ -1565,6 +2199,9 @@ impl GroupBuilder {
 
     /// Add a shared subcommand with a specific registered name.
     pub fn command_shared_with_name(mut self, name: &str, cmd: Arc<dyn CommandLike>) -> Self {
+        if !self.commands.contains_key(name) {
+            self.command_order.push(name.to_string());
+        }
         // If we're replacing an existing name, unlink it from prior alias metadata.
         if let Some(old_id) = self.command_ids_by_name.get(name).copied() {
             if let Some(names) = self.command_aliases_by_id.get_mut(&old_id) {
@@ -1590,7 +2227,7 @@ impl GroupBuilder {
         self.command_ids_by_name.insert(name.to_string(), id);
         self.command_aliases_by_id
             .entry(id)
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(name.to_string());
 
         if let Some(names) = self.command_aliases_by_id.get_mut(&id) {
@@ -1644,10 +2281,7 @@ impl GroupBuilder {
     /// Set the result callback for processing subcommand results.
     pub fn result_callback<F>(mut self, f: F) -> Self
     where
-        F: Fn(&Context, Vec<Box<dyn Any + Send + Sync>>) -> Result<(), ClickError>
-            + Send
-            + Sync
-            + 'static,
+        F: Fn(&Context, Vec<ClickValue>) -> Result<ClickValue, ClickError> + Send + Sync + 'static,
     {
         self.result_callback = Some(Box::new(f));
         self
@@ -1711,7 +2345,7 @@ impl GroupBuilder {
         }
         if let Some(callback) = self.callback {
             // We need to wrap the callback
-            let callback_wrapper = move |ctx: &Context| callback(ctx);
+            let callback_wrapper = move |ctx: &Arc<Context>| callback(ctx);
             cmd_builder = cmd_builder.callback(callback_wrapper);
         }
 
@@ -1720,6 +2354,7 @@ impl GroupBuilder {
         Group {
             command,
             commands: self.commands,
+            command_order: self.command_order,
             command_ids_by_name: self.command_ids_by_name,
             command_aliases_by_id: self.command_aliases_by_id,
             next_command_id: self.next_command_id,
@@ -1767,7 +2402,7 @@ mod tests {
     }
 
     #[test]
-    fn test_list_commands_sorted() {
+    fn test_list_commands_preserves_declaration_order() {
         let group = Group::new("cli")
             .command(Command::new("zebra").build())
             .command(Command::new("alpha").build())
@@ -1775,7 +2410,7 @@ mod tests {
             .build();
 
         let commands = group.list_commands();
-        assert_eq!(commands, vec!["alpha", "middle", "zebra"]);
+        assert_eq!(commands, vec!["zebra", "alpha", "middle"]);
     }
 
     #[test]
@@ -1837,7 +2472,7 @@ mod tests {
             .invoke_without_command(true)
             .callback(move |_ctx| {
                 called_clone.store(true, Ordering::SeqCst);
-                Ok(())
+                Ok(ClickValue::Null)
             })
             .build();
 
@@ -1845,7 +2480,7 @@ mod tests {
         assert!(!group.subcommand_required);
 
         // Create context with no subcommand
-        let ctx = ContextBuilder::new().info_name("cli").build();
+        let ctx = Arc::new(ContextBuilder::new().info_name("cli").build());
 
         // Invoke should call the group callback
         let result = group.invoke(&ctx);
@@ -1869,7 +2504,7 @@ mod tests {
             )
             .build();
 
-        let ctx = ContextBuilder::new().info_name("cli").build();
+        let ctx = Arc::new(ContextBuilder::new().info_name("cli").build());
         let help = group.get_help(&ctx);
 
         assert!(help.contains("Usage:"));
@@ -1888,7 +2523,7 @@ mod tests {
             .command(Command::new("world").build())
             .build();
 
-        let ctx = ContextBuilder::new().info_name("cli").build();
+        let ctx = Arc::new(ContextBuilder::new().info_name("cli").build());
 
         // Resolve existing command
         let args = vec!["hello".to_string(), "arg1".to_string()];
@@ -2035,7 +2670,7 @@ mod tests {
     fn test_missing_command_error() {
         let group = Group::new("cli").subcommand_required(true).build();
 
-        let ctx = ContextBuilder::new().info_name("cli").build();
+        let ctx = Arc::new(ContextBuilder::new().info_name("cli").build());
 
         // No args and subcommand required should error
         let result = group.invoke(&ctx);
@@ -2116,7 +2751,7 @@ mod tests {
                                 *lock = name.to_string();
                             }
                         }
-                        Ok(())
+                        Ok(ClickValue::Null)
                     })
                     .build(),
             )
@@ -2145,43 +2780,56 @@ mod tests {
                     .callback(move |ctx| {
                         *width_clone.lock().unwrap() = ctx.terminal_width();
                         *color_clone.lock().unwrap() = ctx.color();
-                        Ok(())
+                        Ok(ClickValue::Null)
                     })
                     .build(),
             )
             .build();
 
-        // Create parent context with specific settings
-        let parent_ctx = ContextBuilder::new()
+        // Invoke directly from an explicit root Arc, without a TLS carrier.
+        let mut root_ctx = ContextBuilder::new()
             .info_name("cli")
             .terminal_width(120)
             .color(true)
             .allow_extra_args(true)
             .build();
-        let _parent_ctx = Arc::new(parent_ctx);
+        root_ctx.args_mut().push("sub".to_string());
+        let root_ctx = Arc::new(root_ctx);
 
-        // Parse args through the group
-        let ctx = group
-            .make_context("cli", vec!["sub".to_string()], None)
-            .unwrap();
-
-        // Manually set the inherited values (simulating what ContextBuilder does with parent)
-        // In real usage, main() would set these up properly
-        push_context(Arc::new(
-            ContextBuilder::new()
-                .info_name("cli")
-                .terminal_width(120)
-                .color(true)
-                .allow_extra_args(true)
-                .build(),
-        ));
-
-        let result = group.invoke(&ctx);
-        pop_context();
+        let result = group.invoke(&root_ctx);
 
         assert!(result.is_ok());
-        // Note: The actual inheritance depends on Context implementation
-        // This test verifies the invoke path doesn't break
+        assert_eq!(*inherited_width.lock().unwrap(), Some(120));
+        assert_eq!(*inherited_color.lock().unwrap(), Some(true));
+        assert!(crate::context::get_current_context().is_none());
+    }
+
+    #[test]
+    fn subcommand_inherits_rust_resource_from_explicit_parent_without_tls() {
+        let observed = Arc::new(AtomicBool::new(false));
+        let observed_from_callback = Arc::clone(&observed);
+        let group = Group::new("cli")
+            .command(
+                Command::new("sub")
+                    .callback(move |ctx| {
+                        assert_eq!(ctx.get_resource::<u32>("service"), Some(&42));
+                        observed_from_callback.store(true, Ordering::SeqCst);
+                        Ok(ClickValue::Null)
+                    })
+                    .build(),
+            )
+            .build();
+        let mut root = ContextBuilder::new()
+            .info_name("cli")
+            .allow_extra_args(true)
+            .resource("service", 42_u32)
+            .build();
+        root.args_mut().push("sub".to_string());
+        let root = Arc::new(root);
+
+        assert_eq!(group.invoke(&root).unwrap(), ClickValue::Null);
+        assert!(observed.load(Ordering::SeqCst));
+        assert!(crate::context::get_current_context().is_none());
     }
 
     #[test]
@@ -2198,7 +2846,7 @@ mod tests {
                 Command::new("cmd1")
                     .callback(move |_ctx| {
                         order1.lock().unwrap().push("cmd1".to_string());
-                        Ok(())
+                        Ok(ClickValue::Null)
                     })
                     .build(),
             )
@@ -2206,7 +2854,7 @@ mod tests {
                 Command::new("cmd2")
                     .callback(move |_ctx| {
                         order2.lock().unwrap().push("cmd2".to_string());
-                        Ok(())
+                        Ok(ClickValue::Null)
                     })
                     .build(),
             )
@@ -2214,7 +2862,7 @@ mod tests {
                 Command::new("cmd3")
                     .callback(move |_ctx| {
                         order3.lock().unwrap().push("cmd3".to_string());
-                        Ok(())
+                        Ok(ClickValue::Null)
                     })
                     .build(),
             )
@@ -2246,7 +2894,7 @@ mod tests {
                 Command::new("first")
                     .callback(move |ctx| {
                         args1.lock().unwrap().push(ctx.args().to_vec());
-                        Ok(())
+                        Ok(ClickValue::Null)
                     })
                     .build(),
             )
@@ -2254,7 +2902,7 @@ mod tests {
                 Command::new("second")
                     .callback(move |ctx| {
                         args2.lock().unwrap().push(ctx.args().to_vec());
-                        Ok(())
+                        Ok(ClickValue::Null)
                     })
                     .build(),
             )
@@ -2279,7 +2927,7 @@ mod tests {
             .invoke_without_command(true)
             .callback(move |_ctx| {
                 called_clone.store(true, Ordering::SeqCst);
-                Ok(())
+                Ok(ClickValue::Null)
             })
             .command(Command::new("sub").build())
             .build();
@@ -2296,10 +2944,15 @@ mod tests {
         let callback_clone = Arc::clone(&result_callback_called);
 
         let group = Group::new("cli")
-            .command(Command::new("sub").callback(|_ctx| Ok(())).build())
-            .result_callback(move |_ctx, _results| {
+            .command(
+                Command::new("sub")
+                    .callback(|_ctx| Ok(ClickValue::String("sub-result".to_string())))
+                    .build(),
+            )
+            .result_callback(move |_ctx, results| {
                 callback_clone.store(true, Ordering::SeqCst);
-                Ok(())
+                assert_eq!(results, vec![ClickValue::String("sub-result".to_string())]);
+                Ok(ClickValue::Bool(true))
             })
             .build();
 
@@ -2318,12 +2971,27 @@ mod tests {
 
         let group = Group::new("cli")
             .chain(true)
-            .command(Command::new("a").callback(|_| Ok(())).build())
-            .command(Command::new("b").callback(|_| Ok(())).build())
+            .command(
+                Command::new("a")
+                    .callback(|_| Ok(ClickValue::String("a-result".to_string())))
+                    .build(),
+            )
+            .command(
+                Command::new("b")
+                    .callback(|_| Ok(ClickValue::I64(2)))
+                    .build(),
+            )
             .result_callback(move |_ctx, results| {
                 callback_clone.store(true, Ordering::SeqCst);
                 *count_clone.lock().unwrap() = results.len();
-                Ok(())
+                assert_eq!(
+                    results,
+                    vec![
+                        ClickValue::String("a-result".to_string()),
+                        ClickValue::I64(2),
+                    ]
+                );
+                Ok(ClickValue::List(results))
             })
             .build();
 
@@ -2344,16 +3012,140 @@ mod tests {
 
         let group = Group::new("cli")
             .invoke_without_command(true)
-            .callback(|_ctx| Ok(()))
-            .result_callback(move |_ctx, _results| {
+            .callback(|_ctx| Ok(ClickValue::String("group-result".to_string())))
+            .result_callback(move |_ctx, results| {
                 callback_clone.store(true, Ordering::SeqCst);
-                Ok(())
+                assert_eq!(
+                    results,
+                    vec![ClickValue::String("group-result".to_string())]
+                );
+                Ok(ClickValue::Null)
             })
             .build();
 
         let result = group.main(vec![]);
         assert!(result.is_ok());
         assert!(result_callback_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn result_callback_commits_output_on_explicit_exit_and_rolls_back_on_error() {
+        let exit_group = Group::new("cli")
+            .invoke_without_command(true)
+            .result_callback(|ctx, _results| {
+                ctx.write_stdout("committed-result");
+                Err(ClickError::Exit { code: 10 })
+            })
+            .build();
+        let exit_ctx = Arc::new(exit_group.make_context("cli", Vec::new(), None).unwrap());
+
+        assert!(matches!(
+            exit_group.invoke(&exit_ctx),
+            Err(ClickError::Exit { code: 10 })
+        ));
+        assert_eq!(exit_ctx.output().combined_bytes(), b"committed-result");
+
+        let error_group = Group::new("cli")
+            .invoke_without_command(true)
+            .result_callback(|ctx, _results| {
+                ctx.write_stdout("rolled-back-result");
+                Err(ClickError::usage("failure"))
+            })
+            .build();
+        let error_ctx = Arc::new(error_group.make_context("cli", Vec::new(), None).unwrap());
+
+        assert!(matches!(
+            error_group.invoke(&error_ctx),
+            Err(ClickError::UsageError { .. })
+        ));
+        assert!(error_ctx.output().events().is_empty());
+
+        let unset_group = Group::new("cli")
+            .invoke_without_command(true)
+            .result_callback(|ctx, _results| {
+                ctx.write_stdout("rolled-back-unset-result");
+                Ok(ClickValue::Unset)
+            })
+            .build();
+        let unset_ctx = Arc::new(unset_group.make_context("cli", Vec::new(), None).unwrap());
+
+        assert!(matches!(
+            unset_group.invoke(&unset_ctx),
+            Err(ClickError::UsageError { .. })
+        ));
+        assert!(unset_ctx.output().events().is_empty());
+    }
+
+    #[test]
+    fn collection_result_callback_obeys_exit_commit_and_failure_rollback() {
+        let exit_collection = CommandCollectionBuilder {
+            base: GroupBuilder::new("coll")
+                .invoke_without_command(true)
+                .result_callback(|ctx, _results| {
+                    ctx.write_stdout("committed-collection-result");
+                    Err(ClickError::Exit { code: 11 })
+                }),
+            sources: Vec::new(),
+        }
+        .build();
+        let exit_ctx = Arc::new(
+            exit_collection
+                .make_context("coll", Vec::new(), None)
+                .unwrap(),
+        );
+
+        assert!(matches!(
+            exit_collection.invoke(&exit_ctx),
+            Err(ClickError::Exit { code: 11 })
+        ));
+        assert_eq!(
+            exit_ctx.output().combined_bytes(),
+            b"committed-collection-result"
+        );
+
+        let error_collection = CommandCollectionBuilder {
+            base: GroupBuilder::new("coll")
+                .invoke_without_command(true)
+                .result_callback(|ctx, _results| {
+                    ctx.write_stdout("rolled-back-collection-result");
+                    Err(ClickError::usage("failure"))
+                }),
+            sources: Vec::new(),
+        }
+        .build();
+        let error_ctx = Arc::new(
+            error_collection
+                .make_context("coll", Vec::new(), None)
+                .unwrap(),
+        );
+
+        assert!(matches!(
+            error_collection.invoke(&error_ctx),
+            Err(ClickError::UsageError { .. })
+        ));
+        assert!(error_ctx.output().events().is_empty());
+
+        let unset_collection = CommandCollectionBuilder {
+            base: GroupBuilder::new("coll")
+                .invoke_without_command(true)
+                .result_callback(|ctx, _results| {
+                    ctx.write_stdout("rolled-back-unset-collection-result");
+                    Ok(ClickValue::Unset)
+                }),
+            sources: Vec::new(),
+        }
+        .build();
+        let unset_ctx = Arc::new(
+            unset_collection
+                .make_context("coll", Vec::new(), None)
+                .unwrap(),
+        );
+
+        assert!(matches!(
+            unset_collection.invoke(&unset_ctx),
+            Err(ClickError::UsageError { .. })
+        ));
+        assert!(unset_ctx.output().events().is_empty());
     }
 
     #[test]
@@ -2373,7 +3165,7 @@ mod tests {
                 Command::new("second")
                     .callback(move |_ctx| {
                         second_clone.store(true, Ordering::SeqCst);
-                        Ok(())
+                        Ok(ClickValue::Null)
                     })
                     .build(),
             )
@@ -2397,7 +3189,7 @@ mod tests {
                 Command::new("cmd1")
                     .callback(move |_ctx| {
                         calls1.lock().unwrap().push("cmd1".to_string());
-                        Ok(())
+                        Ok(ClickValue::Null)
                     })
                     .build(),
             )
@@ -2423,13 +3215,13 @@ mod tests {
         let group = Group::new("cli")
             .callback(move |_ctx| {
                 order_group.lock().unwrap().push("group".to_string());
-                Ok(())
+                Ok(ClickValue::Null)
             })
             .command(
                 Command::new("sub")
                     .callback(move |_ctx| {
                         order_sub.lock().unwrap().push("sub".to_string());
-                        Ok(())
+                        Ok(ClickValue::Null)
                     })
                     .build(),
             )
@@ -2454,13 +3246,13 @@ mod tests {
             .chain(true)
             .callback(move |_ctx| {
                 order_group.lock().unwrap().push("group".to_string());
-                Ok(())
+                Ok(ClickValue::Null)
             })
             .command(
                 Command::new("a")
                     .callback(move |_ctx| {
                         order_a.lock().unwrap().push("a".to_string());
-                        Ok(())
+                        Ok(ClickValue::Null)
                     })
                     .build(),
             )
@@ -2468,7 +3260,7 @@ mod tests {
                 Command::new("b")
                     .callback(move |_ctx| {
                         order_b.lock().unwrap().push("b".to_string());
-                        Ok(())
+                        Ok(ClickValue::Null)
                     })
                     .build(),
             )
@@ -2603,42 +3395,32 @@ mod tests {
             .command(Command::new("sub").help("Does something.").build())
             .build();
 
-        // Install renderer on a context, then use main() path through testing::CliRunner
-        // Instead, simulate directly: make the root context with renderer, push it, invoke.
-        let root_ctx = Arc::new(
-            ContextBuilder::new()
-                .info_name("cli")
-                .allow_extra_args(true)
-                .allow_interspersed_args(false)
-                .help_renderer(renderer)
-                .build(),
-        );
-
-        // Parse args for the group (produces root_ctx with args = ["sub", "--help"])
-        // We simulate the Group::invoke flow: build a ctx with remaining args.
+        // Invoke from the explicit root context; no TLS lookup participates.
         let mut ctx = ContextBuilder::new()
             .info_name("cli")
             .allow_extra_args(true)
             .allow_interspersed_args(false)
-            .help_renderer(Arc::new(move |_cmd, ctx2| {
-                format!("RICH2:{}", ctx2.info_name().unwrap_or(""))
-            }))
+            .help_renderer(renderer)
             .build();
         // Inject the remaining args that would trigger subcommand --help
         ctx.args_mut().push("sub".to_string());
         ctx.args_mut().push("--help".to_string());
+        let ctx = Arc::new(ctx);
 
-        push_context(Arc::clone(&root_ctx));
         let result = group.invoke(&ctx);
-        pop_context();
 
-        // Result is Ok because we handled Exit{0} in the renderer path
-        assert!(result.is_ok());
+        let help = match result {
+            Err(ClickError::HelpRequested { help }) => help,
+            other => panic!("expected structured help outcome, got {other:?}"),
+        };
+        assert_eq!(help, "RICH:cli sub");
+        assert_eq!(*captured_name.lock().unwrap(), Some("cli sub".to_string()));
+        assert!(crate::context::get_current_context().is_none());
     }
 
     #[test]
     fn test_fallback_renderer_used_when_no_custom_renderer() {
-        // Without a renderer, the plain get_help() fallback is used; result is Ok.
+        // Without a renderer, the structured help outcome carries plain help text.
         let group = Group::new("cli")
             .command(Command::new("sub").help("Sub help text.").build())
             .build();
@@ -2650,13 +3432,14 @@ mod tests {
             .build();
         ctx.args_mut().push("sub".to_string());
         ctx.args_mut().push("--help".to_string());
+        let ctx = Arc::new(ctx);
 
-        let root_ctx = Arc::new(ContextBuilder::new().info_name("cli").build());
-        push_context(Arc::clone(&root_ctx));
         let result = group.invoke(&ctx);
-        pop_context();
 
-        assert!(result.is_ok());
+        assert!(matches!(
+            result,
+            Err(ClickError::HelpRequested { help }) if help.contains("Sub help text.")
+        ));
     }
 
     #[test]
@@ -2686,13 +3469,176 @@ mod tests {
             .build();
         ctx.args_mut().push("step1".to_string());
         ctx.args_mut().push("--help".to_string());
+        let ctx = Arc::new(ctx);
 
-        let root_ctx = Arc::new(ContextBuilder::new().info_name("cli").build());
-        push_context(Arc::clone(&root_ctx));
         let result = group.invoke(&ctx);
-        pop_context();
 
-        assert!(result.is_ok());
+        assert!(matches!(
+            result,
+            Err(ClickError::HelpRequested { help }) if help == "CHAIN_RICH"
+        ));
         assert!(renderer_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stable_graph_ids_follow_declaration_order_and_preserve_alias_identity() {
+        let shared: Arc<dyn CommandLike> = Arc::new(Command::new("leaf").build());
+        let graph = Group::new("root")
+            .command(Command::new("second").build())
+            .command_shared_with_name("primary", Arc::clone(&shared))
+            .command_shared_with_name("alias", shared)
+            .build();
+
+        let first = index_command_graph(&graph);
+        let second = index_command_graph(&graph);
+        assert_eq!(first, second);
+        assert_eq!(first.root_id().get(), 1);
+        assert!(first.nodes().iter().all(|node| node.id.get() != 0));
+        assert!(first
+            .parameters()
+            .iter()
+            .all(|parameter| parameter.id.get() != 0));
+        assert!(first
+            .registrations()
+            .iter()
+            .all(|registration| registration.id.get() != 0));
+        assert_eq!(
+            first
+                .registrations()
+                .iter()
+                .map(|registration| registration.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["second", "primary", "alias"]
+        );
+        assert_eq!(
+            first.registrations()[1].target_id,
+            first.registrations()[2].target_id
+        );
+    }
+
+    #[test]
+    fn group_config_applies_every_setting_without_reordering_registrations() {
+        let shared: Arc<dyn CommandLike> = Arc::new(Command::new("leaf").build());
+        let config = GroupConfig {
+            help: Some("group help".to_string()),
+            epilog: Some("group epilog".to_string()),
+            short_help: Some("group short".to_string()),
+            hidden: true,
+            deprecated: Some("group old".to_string()),
+            add_help_option: true,
+            help_option: Some(ClickOption::new(&["--assist"]).build()),
+            no_args_is_help: Some(false),
+            chain: true,
+            invoke_without_command: true,
+            subcommand_required: Some(false),
+            subcommand_metavar: Some("<STEP>...".to_string()),
+        };
+        let group = Group::new("root")
+            .command_shared_with_name("primary", Arc::clone(&shared))
+            .command_shared_with_name("alias", shared)
+            .apply_config(config)
+            .expect("valid config")
+            .build();
+
+        assert_eq!(group.command.help.as_deref(), Some("group help"));
+        assert_eq!(group.command.epilog.as_deref(), Some("group epilog"));
+        assert_eq!(group.command.short_help.as_deref(), Some("group short"));
+        assert!(group.command.hidden);
+        assert_eq!(group.command.deprecated.as_deref(), Some("group old"));
+        assert!(group.command.add_help_option);
+        assert_eq!(
+            group
+                .command
+                .get_help_option(&ContextBuilder::new().build())
+                .expect("custom help option")
+                .long,
+            vec!["--assist"]
+        );
+        assert!(!group.command.no_args_is_help);
+        assert!(group.chain);
+        assert!(group.invoke_without_command);
+        assert!(!group.subcommand_required);
+        assert_eq!(group.subcommand_metavar, "<STEP>...");
+        assert_eq!(group.list_commands(), vec!["primary", "alias"]);
+        assert_eq!(group.list_command_aliases("primary"), vec!["alias"]);
+    }
+
+    #[test]
+    fn collection_config_applies_base_settings_and_validates_conflicts() {
+        let config = CollectionConfig {
+            base: GroupConfig {
+                help: Some("collection help".to_string()),
+                invoke_without_command: true,
+                subcommand_required: Some(false),
+                no_args_is_help: Some(false),
+                ..GroupConfig::default()
+            },
+        };
+        let collection = CommandCollection::new("root")
+            .command(Command::new("first").build())
+            .apply_config(config)
+            .expect("valid config")
+            .build();
+        assert_eq!(
+            collection.base.command.help.as_deref(),
+            Some("collection help")
+        );
+        assert!(collection.base.invoke_without_command);
+        assert!(!collection.base.subcommand_required);
+
+        let conflict = GroupConfig {
+            invoke_without_command: true,
+            subcommand_required: Some(true),
+            ..GroupConfig::default()
+        };
+        assert!(matches!(
+            conflict.validate(),
+            Err(ConfigurationError::Conflict {
+                first: "invoke_without_command",
+                second: "subcommand_required",
+                ..
+            })
+        ));
+        let nul = GroupConfig {
+            subcommand_metavar: Some("bad\0meta".to_string()),
+            ..GroupConfig::default()
+        };
+        assert!(matches!(
+            nul.validate(),
+            Err(ConfigurationError::ContainsNul {
+                field: "subcommand_metavar"
+            })
+        ));
+    }
+
+    #[test]
+    fn collection_registration_projection_is_base_then_source_declaration_order() {
+        let shared: Arc<dyn CommandLike> = Arc::new(Command::new("leaf").build());
+        let base = Group::new("base")
+            .command_shared_with_name("primary", Arc::clone(&shared))
+            .command_shared_with_name("alias", shared)
+            .build();
+        let source = Group::new("source")
+            .command(Command::new("third").build())
+            .command_with_name("primary", Command::new("shadowed").build())
+            .build();
+        let collection = CommandCollection {
+            base,
+            sources: vec![source],
+        };
+
+        let graph = index_command_graph(&collection);
+        assert_eq!(
+            graph
+                .registrations()
+                .iter()
+                .map(|registration| registration.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["primary", "alias", "third"]
+        );
+        assert_eq!(
+            graph.registrations()[0].target_id,
+            graph.registrations()[1].target_id
+        );
     }
 }

@@ -10,9 +10,13 @@
 //! Note: The Python version dynamically loads commands from the filesystem.
 //! This Rust version statically registers commands for simplicity.
 
-use click::{group::CommandLike, Argument, ClickOption, Command, Context, Group, PathType, Result};
+use click::{
+    group::CommandLike, Argument, ClickOption, ClickValue, Command, Context, Group, PathType,
+    Result,
+};
 use std::env;
 use std::io::{self, Write};
+use std::sync::Arc;
 
 // =============================================================================
 // Environment - shared state passed between commands
@@ -63,7 +67,7 @@ fn build_cli() -> Group {
         .invoke_without_command(true)
         .option(
             ClickOption::new(&["--home"])
-                .type_any(
+                .type_(
                     PathType::new()
                         .exists(true)
                         .file_okay(false)
@@ -86,23 +90,23 @@ fn build_cli() -> Group {
         .build()
 }
 
-fn cli_callback(ctx: &Context) -> Result<()> {
+fn cli_callback(ctx: &Arc<Context>) -> Result<ClickValue> {
     // Create environment with parsed options
     let mut env = Environment::new();
 
-    if let Some(verbose) = ctx.get_param::<String>("verbose") {
+    if let Some(verbose) = ctx.get_param("verbose").and_then(ClickValue::as_str) {
         env.verbose = verbose == "true";
     }
 
-    if let Some(home) = ctx.get_param::<String>("home") {
-        env.home = home.clone();
+    if let Some(home) = ctx.get_param("home").and_then(ClickValue::as_str) {
+        env.home = home.to_owned();
     }
 
     // In Python Click, we'd store this via pass_context decorator.
     // Here we just log that we're ready if verbose.
     env.vlog(&format!("Complex CLI initialized with home: {}", env.home));
 
-    Ok(())
+    Ok(ClickValue::Null)
 }
 
 // =============================================================================
@@ -123,17 +127,18 @@ fn build_init_command() -> Command {
         .build()
 }
 
-fn init_callback(ctx: &Context) -> Result<()> {
+fn init_callback(ctx: &Arc<Context>) -> Result<ClickValue> {
     // Get environment from parent context or create new one
     let env = get_environment_from_context(ctx);
 
     let path = ctx
-        .get_param::<String>("path")
-        .cloned()
+        .get_param("path")
+        .and_then(ClickValue::as_str)
+        .map(str::to_owned)
         .unwrap_or_else(|| env.home.clone());
 
     env.log(&format!("Initialized the repository in {}", path));
-    Ok(())
+    Ok(ClickValue::Null)
 }
 
 // =============================================================================
@@ -148,13 +153,13 @@ fn build_status_command() -> Command {
         .build()
 }
 
-fn status_callback(ctx: &Context) -> Result<()> {
+fn status_callback(ctx: &Arc<Context>) -> Result<ClickValue> {
     let env = get_environment_from_context(ctx);
 
     env.log("Changed files: none");
     env.vlog("bla bla bla, debug info");
 
-    Ok(())
+    Ok(ClickValue::Null)
 }
 
 // =============================================================================
@@ -169,20 +174,20 @@ fn get_environment_from_context(ctx: &Context) -> Environment {
     let mut env = Environment::new();
 
     // Check current context
-    if let Some(verbose) = ctx.get_param::<String>("verbose") {
+    if let Some(verbose) = ctx.get_param("verbose").and_then(ClickValue::as_str) {
         env.verbose = verbose == "true";
     }
-    if let Some(home) = ctx.get_param::<String>("home") {
-        env.home = home.clone();
+    if let Some(home) = ctx.get_param("home").and_then(ClickValue::as_str) {
+        env.home = home.to_owned();
     }
 
     // Check parent context
     if let Some(parent) = ctx.parent() {
-        if let Some(verbose) = parent.get_param::<String>("verbose") {
+        if let Some(verbose) = parent.get_param("verbose").and_then(ClickValue::as_str) {
             env.verbose = verbose == "true";
         }
-        if let Some(home) = parent.get_param::<String>("home") {
-            env.home = home.clone();
+        if let Some(home) = parent.get_param("home").and_then(ClickValue::as_str) {
+            env.home = home.to_owned();
         }
     }
 

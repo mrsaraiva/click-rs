@@ -16,15 +16,24 @@
 //! - Multi-line message input
 
 use click::{
-    echo, make_pass_decorator, Argument, ClickError, ClickOption, Command, CommandLike, Group,
-    Result,
+    echo, make_pass_decorator, Argument, ClickError, ClickOption, ClickValue, Command, CommandLike,
+    Group, Result,
 };
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, Write};
 use std::sync::Arc;
 
-/// Repository state object that gets passed between commands.
+fn string_list(value: Option<&ClickValue>) -> Vec<&str> {
+    value
+        .and_then(ClickValue::as_list)
+        .into_iter()
+        .flatten()
+        .filter_map(ClickValue::as_str)
+        .collect()
+}
+
+/// Repository state resource that gets passed between commands.
 #[derive(Debug, Clone)]
 struct Repo {
     home: String,
@@ -81,16 +90,22 @@ fn main() {
                 .build(),
         )
         .callback(pass_repo().decorate(|_repo: &Repo, ctx| {
-            let src = ctx.get_param::<String>("src")
+            let src = ctx
+                .get_param("src")
+                .and_then(ClickValue::as_str)
                 .ok_or_else(|| ClickError::missing_argument("SRC"))?;
-            let dest = ctx.get_param::<String>("dest")
-                .map(|s| s.as_str())
+            let dest = ctx
+                .get_param("dest")
+                .and_then(ClickValue::as_str)
                 .unwrap_or("");
-            let shallow = ctx.get_param::<String>("shallow")
+            let shallow = ctx
+                .get_param("shallow")
+                .and_then(ClickValue::as_str)
                 .map(|s| s == "true")
                 .unwrap_or(false);
-            let rev = ctx.get_param::<String>("rev")
-                .map(|s| s.as_str())
+            let rev = ctx
+                .get_param("rev")
+                .and_then(ClickValue::as_str)
                 .unwrap_or("HEAD");
 
             // If dest is empty, derive from src
@@ -106,7 +121,7 @@ fn main() {
             }
             echo(&format!("Checking out revision {}", rev), true, false, None);
 
-            Ok(())
+            Ok(ClickValue::Null)
         }))
         .build();
 
@@ -121,7 +136,8 @@ fn main() {
         )
         .callback(pass_repo().decorate(|repo: &Repo, ctx| {
             let confirmed = ctx
-                .get_param::<String>("yes")
+                .get_param("yes")
+                .and_then(ClickValue::as_str)
                 .map(|s| s == "true")
                 .unwrap_or(false);
 
@@ -134,13 +150,13 @@ fn main() {
                 let input = input.trim().to_lowercase();
                 if input != "y" && input != "yes" {
                     echo("Aborted!", true, false, None);
-                    return Ok(());
+                    return Ok(ClickValue::Null);
                 }
             }
 
             echo(&format!("Destroying repo {}", repo.home), true, false, None);
             echo("Deleted!", true, false, None);
-            Ok(())
+            Ok(ClickValue::Null)
         }))
         .build();
 
@@ -167,13 +183,16 @@ fn main() {
         )
         .callback(pass_repo().decorate(|repo: &Repo, ctx| {
             let username = ctx
-                .get_param::<String>("username")
+                .get_param("username")
+                .and_then(ClickValue::as_str)
                 .ok_or_else(|| ClickError::missing_option("--username"))?;
             let email = ctx
-                .get_param::<String>("email")
+                .get_param("email")
+                .and_then(ClickValue::as_str)
                 .ok_or_else(|| ClickError::missing_option("--email"))?;
             let password = ctx
-                .get_param::<String>("password")
+                .get_param("password")
+                .and_then(ClickValue::as_str)
                 .ok_or_else(|| ClickError::missing_option("--password"))?;
 
             // In a real app, we would modify the repo object
@@ -185,7 +204,7 @@ fn main() {
             }
 
             echo("Changed credentials.", true, false, None);
-            Ok(())
+            Ok(ClickValue::Null)
         }))
         .build();
 
@@ -205,12 +224,8 @@ fn main() {
                 .build(),
         )
         .callback(pass_repo().decorate(|_repo: &Repo, ctx| {
-            let message = ctx.get_param::<Vec<String>>("message")
-                .cloned()
-                .unwrap_or_default();
-            let files = ctx.get_param::<Vec<String>>("files")
-                .cloned()
-                .unwrap_or_default();
+            let message = string_list(ctx.get_param("message"));
+            let files = string_list(ctx.get_param("files"));
 
             let msg = if message.is_empty() {
                 // In the Python version, this would open an editor
@@ -229,7 +244,7 @@ fn main() {
 
             echo(&format!("Files to be committed: {}", files_str), true, false, None);
             echo(&format!("Commit message:\n{}", msg), true, false, None);
-            Ok(())
+            Ok(ClickValue::Null)
         }))
         .build();
 
@@ -255,12 +270,14 @@ fn main() {
                 .build(),
         )
         .callback(pass_repo().decorate(|repo: &Repo, ctx| {
-            let src = ctx.get_param::<Vec<String>>("src")
-                .cloned()
-                .unwrap_or_default();
-            let dst = ctx.get_param::<String>("dst")
+            let src = string_list(ctx.get_param("src"));
+            let dst = ctx
+                .get_param("dst")
+                .and_then(ClickValue::as_str)
                 .ok_or_else(|| ClickError::missing_argument("DST"))?;
-            let force = ctx.get_param::<String>("force")
+            let force = ctx
+                .get_param("force")
+                .and_then(ClickValue::as_str)
                 .map(|s| s == "true")
                 .unwrap_or(false);
 
@@ -271,7 +288,7 @@ fn main() {
             for file in &src {
                 echo(&format!("Copy from {} -> {}", file, dst), true, false, None);
             }
-            Ok(())
+            Ok(ClickValue::Null)
         }))
         .build();
 
@@ -342,7 +359,7 @@ fn main() {
         i += 1;
     }
 
-    // Create the Repo object
+    // Create the Repo resource.
     let repo_path = std::path::Path::new(&repo_home)
         .canonicalize()
         .map(|p| p.display().to_string())
@@ -353,7 +370,7 @@ fn main() {
         repo.set_config(&key, &val);
     }
 
-    // Run the CLI with the Repo object in context
+    // Run the CLI with the Repo resource in context.
     let result = run_with_repo(cli, args, repo);
 
     if let Err(e) = result {
@@ -366,24 +383,28 @@ fn main() {
     }
 }
 
-/// Run the CLI with a Repo object stored in the context.
-fn run_with_repo(cli: Group, args: Vec<String>, repo: Repo) -> Result<()> {
+/// Run the CLI with a Repo resource stored in the context.
+// The explicit invocation contract requires Arc<Context> even though this CLI is single-threaded.
+#[allow(clippy::arc_with_non_send_sync)]
+fn run_with_repo(cli: Group, args: Vec<String>, repo: Repo) -> Result<ClickValue> {
     let prog_name = cli.name().unwrap_or("repo").to_string();
 
-    // Create context with repo as the obj
+    // Create the invocation context.
     let ctx = cli.make_context(&prog_name, args, None)?;
     let mut ctx = ctx;
 
-    // Store the Repo object in context
-    ctx.set_obj(repo);
+    // Store Repo outside ClickValue semantics.
+    ctx.set_resource(std::any::type_name::<Repo>(), repo);
 
     let ctx = Arc::new(ctx);
-    click::push_context(Arc::clone(&ctx));
-
     let result = cli.invoke(&ctx);
+    let cleanup_result = ctx.close().map_err(ClickError::from);
 
-    click::pop_context();
-    ctx.close();
-
-    result
+    match result {
+        Err(error) => Err(error),
+        Ok(value) => {
+            cleanup_result?;
+            Ok(value)
+        }
+    }
 }

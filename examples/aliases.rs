@@ -12,8 +12,8 @@
 //! - pass_decorator pattern for sharing state
 
 use click::{
-    echo, make_pass_decorator, Argument, ClickError, ClickOption, Command, CommandLike, Context,
-    ContextBuilder, Group, Result,
+    echo, make_pass_decorator, Argument, ClickError, ClickOption, ClickValue, Command, CommandLike,
+    Context, ContextBuilder, Group, Result,
 };
 use std::collections::HashMap;
 use std::env;
@@ -77,7 +77,7 @@ impl Config {
     }
 }
 
-/// Thread-safe wrapper for Config that can be stored in context.
+/// Thread-safe wrapper for Config that can be stored as a context resource.
 #[derive(Debug, Clone)]
 struct SharedConfig(Arc<Mutex<Config>>);
 
@@ -153,9 +153,41 @@ impl AliasedGroup {
     }
 }
 
+// CommandLike's explicit invocation contract requires Arc<Context>.
+#[allow(clippy::arc_with_non_send_sync)]
 impl CommandLike for AliasedGroup {
     fn name(&self) -> Option<&str> {
         self.inner.name()
+    }
+
+    fn definition_identity(&self) -> [u8; 16] {
+        self.inner.definition_identity()
+    }
+
+    fn declared_parameters(
+        &self,
+    ) -> Vec<(&dyn click::Parameter, click::group::GraphParameterKind)> {
+        self.inner.declared_parameters()
+    }
+
+    fn declared_registrations(&self) -> Vec<click::group::CommandRegistration<'_>> {
+        self.inner.declared_registrations()
+    }
+
+    fn command_kind(&self) -> click::group::CommandNodeKind {
+        self.inner.command_kind()
+    }
+
+    fn help_text(&self) -> Option<&str> {
+        self.inner.help_text()
+    }
+
+    fn declared_command(&self) -> &Command {
+        self.inner.declared_command()
+    }
+
+    fn snapshot_metadata(&self) -> click::group::CommandSnapshotMetadata {
+        self.inner.snapshot_metadata()
     }
 
     fn make_context(
@@ -167,7 +199,7 @@ impl CommandLike for AliasedGroup {
         self.inner.make_context(info_name, args, parent)
     }
 
-    fn invoke(&self, ctx: &Context) -> Result<()> {
+    fn invoke(&self, ctx: &Arc<Context>) -> Result<ClickValue> {
         let args = ctx.args().to_vec();
 
         if args.is_empty() {
@@ -182,16 +214,19 @@ impl CommandLike for AliasedGroup {
             if let Some(cmd) = self.inner.get_command(&resolved_name) {
                 // Create context for subcommand
                 let remaining = args[1..].to_vec();
-                let parent_arc = click::get_current_context();
-                let sub_ctx = cmd.make_context(&resolved_name, remaining, parent_arc)?;
+                let sub_ctx = cmd.make_context(&resolved_name, remaining, Some(Arc::clone(ctx)))?;
                 let sub_ctx = Arc::new(sub_ctx);
 
-                click::push_context(Arc::clone(&sub_ctx));
                 let result = cmd.invoke(&sub_ctx);
-                click::pop_context();
-                sub_ctx.close();
+                let cleanup_result = sub_ctx.close().map_err(ClickError::from);
 
-                return result;
+                return match result {
+                    Err(error) => Err(error),
+                    Ok(value) => {
+                        cleanup_result?;
+                        Ok(value)
+                    }
+                };
             }
         }
 
@@ -225,12 +260,16 @@ impl CommandLike for AliasedGroup {
         let ctx = self.make_context(&prog_name, args, None)?;
         let ctx = Arc::new(ctx);
 
-        click::push_context(Arc::clone(&ctx));
         let result = self.invoke(&ctx);
-        click::pop_context();
-        ctx.close();
+        let cleanup_result = ctx.close().map_err(ClickError::from);
 
-        result
+        match result {
+            Err(error) => Err(error),
+            Ok(_) => {
+                cleanup_result?;
+                Ok(())
+            }
+        }
     }
 
     fn get_help(&self, ctx: &Context) -> String {
@@ -248,12 +287,10 @@ impl CommandLike for AliasedGroup {
     fn get_usage(&self, ctx: &Context) -> String {
         self.inner.get_usage(ctx)
     }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
+// The explicit invocation contract requires Arc<Context> even though this CLI is single-threaded.
+#[allow(clippy::arc_with_non_send_sync)]
 fn main() {
     // Create shared config
     let config = SharedConfig::new();
@@ -277,7 +314,7 @@ fn main() {
         .help("Pushes changes.")
         .callback(|_ctx| {
             echo("Push", true, false, None);
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build();
 
@@ -285,7 +322,7 @@ fn main() {
         .help("Pulls changes.")
         .callback(|_ctx| {
             echo("Pull", true, false, None);
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build();
 
@@ -293,7 +330,7 @@ fn main() {
         .help("Clones a repository.")
         .callback(|_ctx| {
             echo("Clone", true, false, None);
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build();
 
@@ -301,7 +338,7 @@ fn main() {
         .help("Commits pending changes.")
         .callback(|_ctx| {
             echo("Commit", true, false, None);
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build();
 
@@ -311,7 +348,7 @@ fn main() {
         .callback(pass_config.decorate(move |cfg: &SharedConfig, _ctx| {
             let path = cfg.with_config(|c| c.path.clone());
             echo(&format!("Status for {}", path), true, false, None);
-            Ok(())
+            Ok(ClickValue::Null)
         }))
         .build();
 
@@ -329,14 +366,16 @@ fn main() {
         .callback(
             make_pass_decorator::<SharedConfig>().decorate(move |cfg: &SharedConfig, ctx| {
                 let alias_ = ctx
-                    .get_param::<String>("alias_")
+                    .get_param("alias_")
+                    .and_then(ClickValue::as_str)
                     .ok_or_else(|| ClickError::missing_argument("ALIAS"))?;
                 let cmd = ctx
-                    .get_param::<String>("cmd")
+                    .get_param("cmd")
+                    .and_then(ClickValue::as_str)
                     .ok_or_else(|| ClickError::missing_argument("CMD"))?;
                 let config_file = ctx
-                    .get_param::<String>("config_file")
-                    .map(|s| s.as_str())
+                    .get_param("config_file")
+                    .and_then(ClickValue::as_str)
                     .unwrap_or("aliases.ini");
 
                 cfg.with_config_mut(|c| {
@@ -352,7 +391,7 @@ fn main() {
                     false,
                     None,
                 );
-                Ok(())
+                Ok(ClickValue::Null)
             }),
         )
         .build();
@@ -408,10 +447,10 @@ fn main() {
         config.with_config_mut(|cfg| cfg.read_config(path));
     }
 
-    // Create context with config object
+    // Create context with the config as a Rust-only resource.
     let mut ctx = ContextBuilder::new()
         .info_name("aliases")
-        .obj(config.clone())
+        .resource(std::any::type_name::<SharedConfig>(), config.clone())
         .allow_extra_args(true)
         .allow_interspersed_args(false)
         .build();
@@ -420,12 +459,8 @@ fn main() {
     *ctx.args_mut() = filtered_args;
 
     let ctx = Arc::new(ctx);
-    click::push_context(Arc::clone(&ctx));
-
     if let Err(e) = cli.invoke(&ctx) {
         eprintln!("{}", e.format_full());
         std::process::exit(e.exit_code());
     }
-
-    click::pop_context();
 }

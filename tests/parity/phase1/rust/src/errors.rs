@@ -264,7 +264,10 @@ fn test_file_error() {
     ];
     for path in &paths {
         let exc = ClickError::file_error(path, "No such file or directory");
-        println!("FileError({}, hint=\"No such file or directory\"):", py_repr(path));
+        println!(
+            "FileError({}, hint=\"No such file or directory\"):",
+            py_repr(path)
+        );
         println!("  format_message() -> {}", py_repr(&exc.format_message()));
     }
 }
@@ -279,7 +282,11 @@ fn test_bad_option_usage() {
 
     for (option_name, msg) in &test_cases {
         let exc = ClickError::bad_option_usage(*option_name, *msg);
-        println!("BadOptionUsage({}, {}):", py_repr(option_name), py_repr(msg));
+        println!(
+            "BadOptionUsage({}, {}):",
+            py_repr(option_name),
+            py_repr(msg)
+        );
         println!("  format_message() -> {}", py_repr(&exc.format_message()));
         println!("  show() -> {}", py_repr(&capture_show(&exc)));
     }
@@ -305,15 +312,34 @@ fn test_exit_codes() {
     println!("\n=== Exit Codes ===");
 
     // Match Python's output format
-    let exceptions: Vec<(&str, Box<dyn Fn() -> ClickError>)> = vec![
+    type ErrorFactory = Box<dyn Fn() -> ClickError>;
+    let exceptions: Vec<(&str, ErrorFactory)> = vec![
         ("ClickException", Box::new(|| ClickError::Exit { code: 1 })), // Base exception has exit code 1
         ("UsageError", Box::new(|| ClickError::usage("test"))),
-        ("BadParameter", Box::new(|| ClickError::bad_parameter("test"))),
-        ("MissingParameter", Box::new(|| ClickError::missing_option("x"))),
-        ("NoSuchOption", Box::new(|| ClickError::no_such_option("--test"))),
-        ("FileError", Box::new(|| ClickError::file_error("/test", ""))),
-        ("BadOptionUsage", Box::new(|| ClickError::bad_option_usage("--test", "test"))),
-        ("BadArgumentUsage", Box::new(|| ClickError::bad_argument_usage("test"))),
+        (
+            "BadParameter",
+            Box::new(|| ClickError::bad_parameter("test")),
+        ),
+        (
+            "MissingParameter",
+            Box::new(|| ClickError::missing_option("x")),
+        ),
+        (
+            "NoSuchOption",
+            Box::new(|| ClickError::no_such_option("--test")),
+        ),
+        (
+            "FileError",
+            Box::new(|| ClickError::file_error("/test", "")),
+        ),
+        (
+            "BadOptionUsage",
+            Box::new(|| ClickError::bad_option_usage("--test", "test")),
+        ),
+        (
+            "BadArgumentUsage",
+            Box::new(|| ClickError::bad_argument_usage("test")),
+        ),
     ];
 
     for (name, create_error) in &exceptions {

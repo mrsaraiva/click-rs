@@ -13,9 +13,11 @@
 //! - Flag options with flag_value
 
 use std::env;
+use std::sync::Arc;
 
 use click::{
-    group::CommandLike, Argument, ClickError, ClickOption, Command, Context, Group, Result,
+    group::CommandLike, Argument, ClickError, ClickOption, ClickValue, Command, Context, Group,
+    Result,
 };
 
 /// Build the main Naval Fate CLI.
@@ -63,13 +65,14 @@ fn build_ship_new_command() -> Command {
         .build()
 }
 
-fn ship_new_callback(ctx: &Context) -> Result<()> {
+fn ship_new_callback(ctx: &Arc<Context>) -> Result<ClickValue> {
     let name = ctx
-        .get_param::<String>("name")
+        .get_param("name")
+        .and_then(ClickValue::as_str)
         .ok_or_else(|| ClickError::missing_argument("NAME"))?;
 
     println!("Created ship {}", name);
-    Ok(())
+    Ok(ClickValue::Null)
 }
 
 /// Build the `ship move` command.
@@ -90,19 +93,22 @@ fn build_ship_move_command() -> Command {
         .build()
 }
 
-fn ship_move_callback(ctx: &Context) -> Result<()> {
+fn ship_move_callback(ctx: &Arc<Context>) -> Result<ClickValue> {
     let ship = ctx
-        .get_param::<String>("ship")
+        .get_param("ship")
+        .and_then(ClickValue::as_str)
         .ok_or_else(|| ClickError::missing_argument("SHIP"))?;
     let x = ctx
-        .get_param::<String>("x")
+        .get_param("x")
+        .and_then(ClickValue::as_str)
         .ok_or_else(|| ClickError::missing_argument("X"))?;
     let y = ctx
-        .get_param::<String>("y")
+        .get_param("y")
+        .and_then(ClickValue::as_str)
         .ok_or_else(|| ClickError::missing_argument("Y"))?;
     let speed = ctx
-        .get_param::<String>("speed")
-        .map(|s| s.as_str())
+        .get_param("speed")
+        .and_then(ClickValue::as_str)
         .unwrap_or("10");
 
     // Parse coordinates as floats
@@ -117,7 +123,7 @@ fn ship_move_callback(ctx: &Context) -> Result<()> {
         "Moving ship {} to {},{} with speed {}",
         ship, x_val, y_val, speed
     );
-    Ok(())
+    Ok(ClickValue::Null)
 }
 
 /// Build the `ship shoot` command.
@@ -131,15 +137,18 @@ fn build_ship_shoot_command() -> Command {
         .build()
 }
 
-fn ship_shoot_callback(ctx: &Context) -> Result<()> {
+fn ship_shoot_callback(ctx: &Arc<Context>) -> Result<ClickValue> {
     let ship = ctx
-        .get_param::<String>("ship")
+        .get_param("ship")
+        .and_then(ClickValue::as_str)
         .ok_or_else(|| ClickError::missing_argument("SHIP"))?;
     let x = ctx
-        .get_param::<String>("x")
+        .get_param("x")
+        .and_then(ClickValue::as_str)
         .ok_or_else(|| ClickError::missing_argument("X"))?;
     let y = ctx
-        .get_param::<String>("y")
+        .get_param("y")
+        .and_then(ClickValue::as_str)
         .ok_or_else(|| ClickError::missing_argument("Y"))?;
 
     // Parse coordinates as floats
@@ -151,7 +160,7 @@ fn ship_shoot_callback(ctx: &Context) -> Result<()> {
         .map_err(|_| ClickError::usage(format!("'{}' is not a valid float.", y)))?;
 
     println!("Ship {} fires to {},{}", ship, x_val, y_val);
-    Ok(())
+    Ok(ClickValue::Null)
 }
 
 /// Build the `mine` command group.
@@ -188,12 +197,14 @@ fn build_mine_set_command() -> Command {
         .build()
 }
 
-fn mine_set_callback(ctx: &Context) -> Result<()> {
+fn mine_set_callback(ctx: &Arc<Context>) -> Result<ClickValue> {
     let x = ctx
-        .get_param::<String>("x")
+        .get_param("x")
+        .and_then(ClickValue::as_str)
         .ok_or_else(|| ClickError::missing_argument("X"))?;
     let y = ctx
-        .get_param::<String>("y")
+        .get_param("y")
+        .and_then(ClickValue::as_str)
         .ok_or_else(|| ClickError::missing_argument("Y"))?;
 
     // Parse coordinates as floats
@@ -205,12 +216,12 @@ fn mine_set_callback(ctx: &Context) -> Result<()> {
         .map_err(|_| ClickError::usage(format!("'{}' is not a valid float.", y)))?;
 
     let mine_type = ctx
-        .get_param::<String>("ty")
-        .map(|s| s.as_str())
+        .get_param("ty")
+        .and_then(ClickValue::as_str)
         .unwrap_or("moored");
 
     println!("Set {} mine at {},{}", mine_type, x_val, y_val);
-    Ok(())
+    Ok(ClickValue::Null)
 }
 
 /// Build the `mine remove` command.
@@ -223,12 +234,14 @@ fn build_mine_remove_command() -> Command {
         .build()
 }
 
-fn mine_remove_callback(ctx: &Context) -> Result<()> {
+fn mine_remove_callback(ctx: &Arc<Context>) -> Result<ClickValue> {
     let x = ctx
-        .get_param::<String>("x")
+        .get_param("x")
+        .and_then(ClickValue::as_str)
         .ok_or_else(|| ClickError::missing_argument("X"))?;
     let y = ctx
-        .get_param::<String>("y")
+        .get_param("y")
+        .and_then(ClickValue::as_str)
         .ok_or_else(|| ClickError::missing_argument("Y"))?;
 
     // Parse coordinates as floats
@@ -240,7 +253,7 @@ fn mine_remove_callback(ctx: &Context) -> Result<()> {
         .map_err(|_| ClickError::usage(format!("'{}' is not a valid float.", y)))?;
 
     println!("Removed mine at {},{}", x_val, y_val);
-    Ok(())
+    Ok(ClickValue::Null)
 }
 
 fn main() {

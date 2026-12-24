@@ -2,6 +2,9 @@
 //!
 //! These mirror `tests/parity/phase4/python/test_decorators.py`.
 
+// click-rs contexts are explicitly thread-confined and use Arc for parent and callback identity.
+#![allow(clippy::arc_with_non_send_sync)]
+
 use click::context::{pop_context, push_context, ContextBuilder};
 use click::ClickError;
 use std::sync::Arc;
@@ -17,7 +20,11 @@ pub fn run() {
 
 #[derive(click::Command)]
 #[command(name = "cli")]
-#[version_option(version = "1.2.3", prog_name = "myapp", message = "%(prog)s, version %(version)s")]
+#[version_option(
+    version = "1.2.3",
+    prog_name = "myapp",
+    message = "%(prog)s, version %(version)s"
+)]
 struct VersionCli {}
 
 #[derive(click::Command)]
@@ -112,7 +119,7 @@ fn test_pass_context_and_obj() {
                 "info_name={}",
                 cli.ctx.info_name().unwrap_or("None")
             ));
-            Ok(())
+            Ok(click::ClickValue::Null)
         }
     });
 
@@ -131,12 +138,16 @@ fn test_pass_context_and_obj() {
         let out = out.clone();
         move |cli, _ctx| {
             out.push(format!("obj={}", cli.obj.value));
-            Ok(())
+            Ok(click::ClickValue::Null)
         }
     });
 
-    let parent = Arc::new(ContextBuilder::new().obj(AppState { value: 7 }).build());
-    let ctx = cmd.make_context("po", vec![], Some(parent)).unwrap();
+    let parent = Arc::new(
+        ContextBuilder::new()
+            .resource(std::any::type_name::<AppState>(), AppState { value: 7 })
+            .build(),
+    );
+    let ctx = Arc::new(cmd.make_context("po", vec![], Some(parent)).unwrap());
     let result = cmd.invoke(&ctx);
 
     println!("# pass_obj:");

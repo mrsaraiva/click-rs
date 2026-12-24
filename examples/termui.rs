@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use click::launch;
 use click::{
-    clear, echo, edit_text, getchar, pause, style, Argument, ClickOption, Color, Command,
-    CommandLike, Group, ProgressBar,
+    clear, echo, edit_text, getchar, pause, style, Argument, ClickOption, ClickValue, Color,
+    Command, CommandLike, Group, ProgressBar,
 };
 
 fn main() {
@@ -88,7 +88,7 @@ fn colordemo_cmd() -> Command {
                 );
                 echo(&styled_bg, true, false, None);
             }
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -116,7 +116,7 @@ fn pager_cmd() -> Command {
                 lines.push(format!("{}. Hello World!", num_styled));
             }
             click::termui::echo_via_pager(&lines.join("\n"), None);
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -133,8 +133,8 @@ fn progress_cmd() -> Command {
         )
         .callback(|ctx| {
             let count_str = ctx
-                .get_param::<String>("count")
-                .map(|s| s.as_str())
+                .get_param("count")
+                .and_then(ClickValue::as_str)
                 .unwrap_or("8000");
             let count: usize = count_str.parse().unwrap_or(8000);
             let count = count.clamp(1, 100000);
@@ -270,7 +270,7 @@ fn progress_cmd() -> Command {
                 bar.finish();
             }
 
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -286,10 +286,11 @@ fn open_cmd() -> Command {
         )
         .callback(|ctx| {
             let url = ctx
-                .get_param::<String>("url")
+                .get_param("url")
+                .and_then(ClickValue::as_str)
                 .ok_or_else(|| click::ClickError::usage("URL argument is required"))?;
             launch(url, false, false)?;
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -301,10 +302,11 @@ fn locate_cmd() -> Command {
         .argument(Argument::new("url").help("File path to locate").build())
         .callback(|ctx| {
             let url = ctx
-                .get_param::<String>("url")
+                .get_param("url")
+                .and_then(ClickValue::as_str)
                 .ok_or_else(|| click::ClickError::usage("URL argument is required"))?;
             launch(url, false, true)?;
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -336,7 +338,7 @@ fn edit_cmd() -> Command {
                     echo("You did not enter anything!", true, false, None);
                 }
             }
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -347,7 +349,7 @@ fn clear_cmd() -> Command {
         .help("Clears the entire screen.")
         .callback(|_ctx| {
             clear();
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -358,7 +360,7 @@ fn pause_cmd() -> Command {
         .help("Waits for the user to press a button.")
         .callback(|_ctx| {
             pause(None);
-            Ok(())
+            Ok(ClickValue::Null)
         })
         .build()
 }
@@ -395,7 +397,7 @@ fn menu_cmd() -> Command {
                             echo("Invalid input", true, false, None);
                         }
                     }
-                    "quit" => return Ok(()),
+                    "quit" => return Ok(ClickValue::Null),
                     _ => unreachable!(),
                 }
             }

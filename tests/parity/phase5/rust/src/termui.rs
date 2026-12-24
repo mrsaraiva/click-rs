@@ -41,7 +41,7 @@ fn test_echo_and_pager() {
             println!("out");
             eprintln!("err");
             echo_via_pager("paged", None);
-            Ok(())
+            Ok(click::ClickValue::Null)
         })
         .build();
 
@@ -56,7 +56,9 @@ fn test_echo_and_pager() {
     if result.exit_code != 0 {
         eprintln!(
             "unexpected error: {}",
-            result.exception_message.unwrap_or_else(|| "unknown".to_string())
+            result
+                .exception_message
+                .unwrap_or_else(|| "unknown".to_string())
         );
         std::process::exit(1);
     }

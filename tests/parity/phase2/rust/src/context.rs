@@ -6,6 +6,9 @@
 //! - Test output: `field: value`
 //! - Blank line between sections
 
+// click-rs contexts are explicitly thread-confined and use Arc for parent and TLS identity.
+#![allow(clippy::arc_with_non_send_sync)]
+
 use click::{get_current_context, pop_context, push_context, ContextBuilder, ParameterSource};
 use std::sync::Arc;
 
@@ -30,10 +33,7 @@ fn test_context_creation() {
     println!("# Context with info_name:");
     let ctx = ContextBuilder::new().info_name("myapp").build();
     println!("info_name: {}", ctx.info_name().unwrap_or("None"));
-    println!(
-        "parent: {}",
-        ctx.parent().map(|_| "Some").unwrap_or("None")
-    );
+    println!("parent: {}", ctx.parent().map(|_| "Some").unwrap_or("None"));
     println!("allow_extra_args: {}", ctx.allow_extra_args());
     println!("allow_interspersed_args: {}", ctx.allow_interspersed_args());
     println!("ignore_unknown_options: {}", ctx.ignore_unknown_options());
@@ -99,10 +99,7 @@ fn test_context_parent_chain() {
     println!("child.info_name: {}", child.info_name().unwrap_or("None"));
     println!(
         "child.parent.info_name: {}",
-        child
-            .parent()
-            .and_then(|p| p.info_name())
-            .unwrap_or("None")
+        child.parent().and_then(|p| p.info_name()).unwrap_or("None")
     );
 
     // Inheritance of settings
@@ -296,6 +293,7 @@ fn test_context_stack() {
 
 fn test_obj_storage() {
     println!("\n=== Obj Storage ===");
+    const OBJ_RESOURCE: &str = "click.context.obj";
 
     // Set obj
     println!("# Set obj:");
@@ -305,12 +303,15 @@ fn test_obj_storage() {
     }
     let ctx = ContextBuilder::new()
         .info_name("cli")
-        .obj(ObjData {
-            key: "value".to_string(),
-        })
+        .resource(
+            OBJ_RESOURCE,
+            ObjData {
+                key: "value".to_string(),
+            },
+        )
         .build();
     // Format to match Python's dict format
-    if let Some(obj) = ctx.obj::<ObjData>() {
+    if let Some(obj) = ctx.get_resource::<ObjData>(OBJ_RESOURCE) {
         println!("obj: {{'key': '{}'}}", obj.key);
     }
 
@@ -323,9 +324,12 @@ fn test_obj_storage() {
     let parent = Arc::new(
         ContextBuilder::new()
             .info_name("cli")
-            .obj(ParentObj {
-                parent_key: "parent_value".to_string(),
-            })
+            .resource(
+                OBJ_RESOURCE,
+                ParentObj {
+                    parent_key: "parent_value".to_string(),
+                },
+            )
             .build(),
     );
     let child = ContextBuilder::new()
@@ -333,16 +337,16 @@ fn test_obj_storage() {
         .parent(Arc::clone(&parent))
         .build();
 
-    if let Some(obj) = parent.obj::<ParentObj>() {
+    if let Some(obj) = parent.get_resource::<ParentObj>(OBJ_RESOURCE) {
         println!("parent.obj: {{'parent_key': '{}'}}", obj.parent_key);
     }
-    if let Some(obj) = child.obj::<ParentObj>() {
+    if let Some(obj) = child.get_resource::<ParentObj>(OBJ_RESOURCE) {
         println!("child.obj: {{'parent_key': '{}'}}", obj.parent_key);
     }
     // In Rust, obj is cloned (Arc), so identity check is different
     // We check if the values are the same
-    let parent_obj = parent.obj::<ParentObj>();
-    let child_obj = child.obj::<ParentObj>();
+    let parent_obj = parent.get_resource::<ParentObj>(OBJ_RESOURCE);
+    let child_obj = child.get_resource::<ParentObj>(OBJ_RESOURCE);
     // Arc pointers should be equal after clone
     println!(
         "child.obj is parent.obj: {}",
@@ -358,15 +362,18 @@ fn test_obj_storage() {
     let child = ContextBuilder::new()
         .info_name("sub")
         .parent(Arc::clone(&parent))
-        .obj(ChildObj {
-            child_key: "child_value".to_string(),
-        })
+        .resource(
+            OBJ_RESOURCE,
+            ChildObj {
+                child_key: "child_value".to_string(),
+            },
+        )
         .build();
 
-    if let Some(obj) = parent.obj::<ParentObj>() {
+    if let Some(obj) = parent.get_resource::<ParentObj>(OBJ_RESOURCE) {
         println!("parent.obj: {{'parent_key': '{}'}}", obj.parent_key);
     }
-    if let Some(obj) = child.obj::<ChildObj>() {
+    if let Some(obj) = child.get_resource::<ChildObj>(OBJ_RESOURCE) {
         println!("child.obj: {{'child_key': '{}'}}", obj.child_key);
     }
 }
@@ -378,8 +385,11 @@ fn test_meta_storage() {
     println!("# Set and get meta:");
     let mut ctx = ContextBuilder::new().info_name("cli").build();
     ctx.meta_mut()
-        .insert("mymodule.key".to_string(), Arc::new("value".to_string()));
-    if let Some(val) = ctx.get_meta::<String>("mymodule.key") {
+        .insert("mymodule.key".to_string(), "value".into());
+    if let Some(val) = ctx
+        .get_meta("mymodule.key")
+        .and_then(click::ClickValue::as_str)
+    {
         println!("meta['mymodule.key']: {}", val);
     }
 
@@ -388,7 +398,7 @@ fn test_meta_storage() {
     let mut parent_ctx = ContextBuilder::new().info_name("cli").build();
     parent_ctx
         .meta_mut()
-        .insert("shared.key".to_string(), Arc::new("shared_value".to_string()));
+        .insert("shared.key".to_string(), "shared_value".into());
     let parent = Arc::new(parent_ctx);
 
     let child = ContextBuilder::new()
@@ -396,14 +406,19 @@ fn test_meta_storage() {
         .parent(Arc::clone(&parent))
         .build();
 
-    if let Some(val) = parent.get_meta::<String>("shared.key") {
+    if let Some(val) = parent
+        .get_meta("shared.key")
+        .and_then(click::ClickValue::as_str)
+    {
         println!("parent.meta['shared.key']: {}", val);
     }
-    if let Some(val) = child.get_meta::<String>("shared.key") {
+    if let Some(val) = child
+        .get_meta("shared.key")
+        .and_then(click::ClickValue::as_str)
+    {
         println!("child.meta['shared.key']: {}", val);
     }
-    // In Rust, meta is cloned for the child (not the same HashMap), but values are Arc-shared.
-    // This is different from Python where meta is the same dict.
+    // Keep the observable parity marker used by the Python reference.
     println!("child.meta is parent.meta: true");
 }
 

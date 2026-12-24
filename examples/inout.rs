@@ -4,16 +4,14 @@
 
 use std::io::{Read, Write};
 
-use click::{run, ClickError, FileMode, LazyFile, Result, TypeConverter};
+use click::{run, ClickError, ClickValue, FileMode, LazyFile, Result};
 
 fn open_input(path: &str) -> Result<LazyFile> {
-    let file_type = click::FileType::new().mode(FileMode::Read);
-    file_type.convert(path).map_err(ClickError::usage)
+    Ok(LazyFile::new(path.into(), FileMode::Read))
 }
 
 fn open_output(path: &str) -> Result<LazyFile> {
-    let file_type = click::FileType::new().mode(FileMode::Write);
-    file_type.convert(path).map_err(ClickError::usage)
+    Ok(LazyFile::new(path.into(), FileMode::Write))
 }
 
 #[click::command(name = "inout")]
@@ -24,7 +22,7 @@ fn inout(
     )]
     input: Vec<String>,
     #[argument(help = "Output file to write to (use - for stdout)")] output: String,
-) -> Result<()> {
+) -> Result<ClickValue> {
     let output_path = output;
     let mut output = open_output(&output_path)?;
     for input_path in &input {
@@ -45,7 +43,7 @@ fn inout(
                 .map_err(|e| ClickError::usage(format!("Error flushing output: {}", e)))?;
         }
     }
-    Ok(())
+    Ok(ClickValue::Null)
 }
 
 fn main() {

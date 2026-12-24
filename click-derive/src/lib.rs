@@ -17,16 +17,16 @@
 //!     name: String,
 //!
 //!     /// Number of times to greet
-//!     #[option(short, long, default = 1)]
+//!     #[option(short, long, default = 1, type = click::INT)]
 //!     count: i32,
 //! }
 //!
 //! impl Greet {
-//!     fn run(&self, _ctx: &click::Context) -> click::Result<()> {
+//!     fn run(&self, _ctx: &click::Context) -> click::Result<click::ClickValue> {
 //!         for _ in 0..self.count {
 //!             println!("Hello, {}!", self.name);
 //!         }
-//!         Ok(())
+//!         Ok(click::ClickValue::Null)
 //!     }
 //! }
 //! ```
@@ -38,6 +38,7 @@ mod attrs;
 mod command;
 mod function;
 mod group;
+mod value;
 
 use command::expand_command;
 use function::{expand_command_fn, expand_group_fn};
@@ -49,7 +50,7 @@ use group::expand_group;
 ///
 /// - `#[command(name = "...")]` - Set the command name (defaults to struct name in kebab-case)
 /// - `#[command(help = "...")]` - Set the help text (defaults to doc comment)
-/// - `#[command(run)]` - Wire `Self::run(&self|self, &Context) -> Result<()>` as callback
+/// - `#[command(run)]` - Wire `Self::run(&self|self, &Context) -> Result<ClickValue>` as callback
 /// - `#[command(hidden)]` - Hide the command from help
 /// - `#[command(no_args_is_help)]` - Show help when no arguments provided
 ///
@@ -66,11 +67,13 @@ use group::expand_group;
 /// - `#[option(count)]` - Count occurrences (-v -v -v = 3)
 /// - `#[option(flag)]` - Boolean flag (no value)
 /// - `#[option(nargs = -1)]` - Variadic option values
-/// - `#[option(type = click::PathType::new())]` - Explicit converter expression
+/// - `#[option(type = click::INT)]` - Explicit sealed built-in converter expression
+/// - `#[option(custom_type = my_converter)]` - Explicit application-defined converter expression
 /// - `#[option(validate = my_validator)]` - Declarative validation (`fn(&T) -> Result<(), String>`)
 /// - `#[option(envvar = "VAR")]` - Read from environment variable
 /// - `#[option(dest = "name")]` - Override destination parameter name
-/// - `#[option(shell_complete = my_completer)]` - Custom value completion callback
+/// - `#[option(shell_complete = my_completer)]` - Custom value completion callback returning `Result<Vec<CompletionItem>, CompletionProviderError>`
+/// - `#[pass_context]` - Retain the explicit invocation `Arc<Context>`
 ///
 /// ## Arguments
 ///
@@ -79,9 +82,10 @@ use group::expand_group;
 /// - `#[argument(required = false)]` - Optional argument
 /// - `#[argument(multiple)]` - Accept multiple values
 /// - `#[argument(nargs = -1)]` - Variadic argument values
-/// - `#[argument(type = click::FileType::new())]` - Explicit converter expression
+/// - `#[argument(type = click::PathType::new())]` - Explicit sealed built-in converter expression
+/// - `#[argument(custom_type = my_converter)]` - Explicit application-defined converter expression
 /// - `#[argument(validate = my_validator)]` - Declarative validation (`fn(&T) -> Result<(), String>`)
-/// - `#[argument(shell_complete = my_completer)]` - Custom completion callback
+/// - `#[argument(shell_complete = my_completer)]` - Custom completion callback returning `Result<Vec<CompletionItem>, CompletionProviderError>`
 ///
 /// # Example
 ///
@@ -92,7 +96,7 @@ use group::expand_group;
 ///     #[option(short, long)]
 ///     name: String,
 ///
-///     #[option(short, long, default = 1)]
+///     #[option(short, long, default = 1, type = click::INT)]
 ///     count: i32,
 ///
 ///     #[argument]
@@ -126,13 +130,14 @@ pub fn derive_command(input: TokenStream) -> TokenStream {
 ///
 /// - `#[group(name = "...")]` - Set the group name
 /// - `#[group(help = "...")]` - Set the help text
-/// - `#[group(run)]` - Wire `Self::run(&self|self, &Context) -> Result<()>` as callback
+/// - `#[group(run)]` - Wire `Self::run(&self|self, &Context) -> Result<ClickValue>` as callback
 /// - `#[group(chain)]` - Enable command chaining
 /// - `#[group(invoke_without_command)]` - Run callback even without subcommand
 ///
 /// # Field Attributes
 ///
 /// - `#[subcommand]` - Mark field as a subcommand
+/// - `#[pass_context]` - Retain the explicit invocation `Arc<Context>`
 ///
 /// # Example
 ///
@@ -182,9 +187,9 @@ pub fn derive_group(input: TokenStream) -> TokenStream {
 ///
 /// ```ignore
 /// #[click::command(name = "hello")]
-/// fn hello(#[argument] name: String, #[option(short, long)] loud: bool) -> click::Result<()> {
+/// fn hello(#[argument] name: String, #[option(short, long)] loud: bool) -> click::Result<click::ClickValue> {
 ///     if loud { println!("HELLO, {}!", name); } else { println!("Hello, {}!", name); }
-///     Ok(())
+///     Ok(click::ClickValue::Null)
 /// }
 ///
 /// let cmd = hello_command();
@@ -208,9 +213,9 @@ pub fn command(args: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// ```ignore
 /// #[click::group(name = "cli", commands = [hello], groups = [admin])]
-/// fn cli(#[option(short, long)] verbose: bool) -> click::Result<()> {
+/// fn cli(#[option(short, long)] verbose: bool) -> click::Result<click::ClickValue> {
 ///     if verbose { println!("verbose mode"); }
-///     Ok(())
+///     Ok(click::ClickValue::Null)
 /// }
 ///
 /// let grp = cli_group();

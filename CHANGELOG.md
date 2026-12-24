@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-23
+
+### Added
+- Structured invocation, snapshot codec (CSB 1.0), typed `ClickValue`, and
+  complete `click-ffi` C/C++ ABI with `click.h` / `click.hpp` and multi-language
+  bindings (C, C++, C#, Go, Node, Zig).
+- Parsed parameter getters in `click-ffi`:
+  - `click_callback_copy_param_utf8(context, name, out_buf, out_cap, out_len)`
+    to read parsed parameters synchronously inside an active callback without
+    reentering `click_value_*`.
+  - `click_invocation_result_copy_params(result, out_params)` returning a
+    sorted `ClickValue::Map` of the invoked callback's parsed parameters.
+  - `click::invocation_result::params()` C++ helper.
+- Optional `program_name` parameter on `click::command::invoke(argv, program_name = nullptr)`
+  in `ffi/include/click.hpp` (removing hardcoded `"click-cpp"`).
+- Prebuilt C/C++ FFI release tarballs (`click-ffi-<version>-<target>.tar.gz`)
+  and `SHA256SUMS` in `.github/workflows/release.yml`.
+
+### Changed
+- Command and group callbacks return `Result<ClickValue>` (breaking API change
+  across `click-rs` and `click-derive`; bumped both to `2.0.0`).
+- Removed stray debug `eprintln!("SNAPSHOT_ERR: ...")` in
+  `click_invocation_result_snapshot`.
+- Fixed `clippy::field_reassign_with_default` in `ffi/src/value.rs`.
+
 ## [1.0.2] - 2026-06-12
 
 ### Added

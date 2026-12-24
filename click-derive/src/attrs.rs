@@ -515,9 +515,9 @@ pub enum FieldAttr {
     Argument(ArgumentAttr),
     #[allow(dead_code)]
     Subcommand(SubcommandAttr),
-    /// Field marked with #[pass_context] - receives &Context in callback
+    /// Field marked with #[pass_context] - retains the explicit Arc<Context>
     PassContext,
-    /// Field marked with #[pass_obj] - receives ctx.obj::<T>() in callback
+    /// Field marked with #[pass_obj] - receives a typed Rust-only resource
     PassObj,
     #[allow(dead_code)]
     Skip,
@@ -547,8 +547,8 @@ pub struct OptionAttr {
     pub show_envvar: bool,
     pub metavar: Option<String>,
     pub nargs: Option<i32>,
-    pub type_name: Option<String>,
     pub type_expr: Option<TokenStream>,
+    pub custom_type_expr: Option<TokenStream>,
     pub value_name: Option<String>,
     pub dest: Option<String>,
     pub validate: Option<TokenStream>,
@@ -647,17 +647,33 @@ impl OptionAttr {
                     let expr: Expr = meta.input.parse()?;
                     result.nargs = Some(parse_i32_expr(expr)?);
                 }
-                Some("type") | Some("type_name") => {
+                Some("type") => {
+                    if result.type_expr.is_some() {
+                        return Err(meta.error("type may be specified only once"));
+                    }
+                    if result.custom_type_expr.is_some() {
+                        return Err(meta.error("type and custom_type are mutually exclusive"));
+                    }
                     let _: Token![=] = meta.input.parse()?;
                     let expr: Expr = meta.input.parse()?;
-                    if let Expr::Lit(ExprLit {
-                        lit: Lit::Str(s), ..
-                    }) = &expr
-                    {
-                        result.type_name = Some(s.value());
-                    } else {
-                        result.type_expr = Some(quote! { #expr });
+                    if matches!(&expr, Expr::Lit(ExprLit { lit: Lit::Str(_), .. })) {
+                        return Err(syn::Error::new_spanned(
+                            expr,
+                            "type requires an explicit sealed converter expression, not a string alias",
+                        ));
                     }
+                    result.type_expr = Some(quote! { #expr });
+                }
+                Some("custom_type") => {
+                    if result.custom_type_expr.is_some() {
+                        return Err(meta.error("custom_type may be specified only once"));
+                    }
+                    if result.type_expr.is_some() {
+                        return Err(meta.error("type and custom_type are mutually exclusive"));
+                    }
+                    let _: Token![=] = meta.input.parse()?;
+                    let expr: Expr = meta.input.parse()?;
+                    result.custom_type_expr = Some(quote! { #expr });
                 }
                 Some("value_name") => {
                     let _: Token![=] = meta.input.parse()?;
@@ -703,8 +719,8 @@ pub struct ArgumentAttr {
     pub metavar: Option<String>,
     pub nargs: Option<i32>,
     pub envvar: Option<String>,
-    pub type_name: Option<String>,
     pub type_expr: Option<TokenStream>,
+    pub custom_type_expr: Option<TokenStream>,
     pub validate: Option<TokenStream>,
     pub shell_complete: Option<TokenStream>,
 }
@@ -763,17 +779,33 @@ impl ArgumentAttr {
                     let lit: LitStr = meta.input.parse()?;
                     result.envvar = Some(lit.value());
                 }
-                Some("type") | Some("type_name") => {
+                Some("type") => {
+                    if result.type_expr.is_some() {
+                        return Err(meta.error("type may be specified only once"));
+                    }
+                    if result.custom_type_expr.is_some() {
+                        return Err(meta.error("type and custom_type are mutually exclusive"));
+                    }
                     let _: Token![=] = meta.input.parse()?;
                     let expr: Expr = meta.input.parse()?;
-                    if let Expr::Lit(ExprLit {
-                        lit: Lit::Str(s), ..
-                    }) = &expr
-                    {
-                        result.type_name = Some(s.value());
-                    } else {
-                        result.type_expr = Some(quote! { #expr });
+                    if matches!(&expr, Expr::Lit(ExprLit { lit: Lit::Str(_), .. })) {
+                        return Err(syn::Error::new_spanned(
+                            expr,
+                            "type requires an explicit sealed converter expression, not a string alias",
+                        ));
                     }
+                    result.type_expr = Some(quote! { #expr });
+                }
+                Some("custom_type") => {
+                    if result.custom_type_expr.is_some() {
+                        return Err(meta.error("custom_type may be specified only once"));
+                    }
+                    if result.type_expr.is_some() {
+                        return Err(meta.error("type and custom_type are mutually exclusive"));
+                    }
+                    let _: Token![=] = meta.input.parse()?;
+                    let expr: Expr = meta.input.parse()?;
+                    result.custom_type_expr = Some(quote! { #expr });
                 }
                 Some("validate") => {
                     let _: Token![=] = meta.input.parse()?;
@@ -837,26 +869,35 @@ impl FieldAttr {
     /// Parse field attributes to determine if it's an option, argument, subcommand,
     /// pass_context, or pass_obj
     pub fn from_attrs(attrs: &[Attribute]) -> Result<Option<Self>> {
+        let mut parsed = None;
+
         for attr in attrs {
-            if attr.path().is_ident("option") {
-                return Ok(Some(FieldAttr::Option(OptionAttr::from_attr(attr)?)));
-            }
-            if attr.path().is_ident("argument") {
-                return Ok(Some(FieldAttr::Argument(ArgumentAttr::from_attr(attr)?)));
-            }
-            if attr.path().is_ident("subcommand") {
-                return Ok(Some(FieldAttr::Subcommand(SubcommandAttr::from_attr(
-                    attr,
-                )?)));
-            }
-            if attr.path().is_ident("pass_context") {
-                return Ok(Some(FieldAttr::PassContext));
-            }
-            if attr.path().is_ident("pass_obj") {
-                return Ok(Some(FieldAttr::PassObj));
+            let next = if attr.path().is_ident("option") {
+                Some(FieldAttr::Option(OptionAttr::from_attr(attr)?))
+            } else if attr.path().is_ident("argument") {
+                Some(FieldAttr::Argument(ArgumentAttr::from_attr(attr)?))
+            } else if attr.path().is_ident("subcommand") {
+                Some(FieldAttr::Subcommand(SubcommandAttr::from_attr(attr)?))
+            } else if attr.path().is_ident("pass_context") {
+                Some(FieldAttr::PassContext)
+            } else if attr.path().is_ident("pass_obj") {
+                Some(FieldAttr::PassObj)
+            } else {
+                None
+            };
+
+            if let Some(next) = next {
+                if parsed.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "a field may have only one click parameter attribute; combine settings in one #[option(...)] or #[argument(...)] attribute",
+                    ));
+                }
+                parsed = Some(next);
             }
         }
-        Ok(None)
+
+        Ok(parsed)
     }
 }
 
@@ -983,35 +1024,19 @@ pub fn extract_inner_type(ty: &Type) -> Option<&Type> {
     None
 }
 
-/// Get the type converter name for a Rust type
-#[allow(dead_code)]
-pub fn type_to_converter(ty: &Type) -> TokenStream {
-    // Handle Option<T> and Vec<T>
-    let inner_ty = extract_inner_type(ty).unwrap_or(ty);
-
-    if let Type::Path(type_path) = inner_ty {
-        if let Some(segment) = type_path.path.segments.last() {
-            let ident = segment.ident.to_string();
-            match ident.as_str() {
-                "String" | "str" => return quote! { click::STRING },
-                "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => {
-                    return quote! { click::INT }
-                }
-                "f32" | "f64" => return quote! { click::FLOAT },
-                "bool" => return quote! { click::BOOL },
-                "PathBuf" | "Path" => return quote! { click::PathType::new() },
-                "Uuid" => return quote! { click::UUID },
-                _ => {}
-            }
-        }
-    }
-    // Default to string
-    quote! { click::STRING }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn option_attr(tokens: TokenStream) -> Result<OptionAttr> {
+        let attribute: Attribute = syn::parse_quote!(#[option(#tokens)]);
+        OptionAttr::from_attr(&attribute)
+    }
+
+    fn argument_attr(tokens: TokenStream) -> Result<ArgumentAttr> {
+        let attribute: Attribute = syn::parse_quote!(#[argument(#tokens)]);
+        ArgumentAttr::from_attr(&attribute)
+    }
 
     #[test]
     fn test_to_kebab_case() {
@@ -1025,5 +1050,85 @@ mod tests {
     fn test_to_snake_case() {
         assert_eq!(to_snake_case("HelloWorld"), "hello_world");
         assert_eq!(to_snake_case("my-option"), "my_option");
+    }
+
+    #[test]
+    fn option_custom_type_is_an_explicit_expression() {
+        let parsed = option_attr(quote!(custom_type = CustomType::new(7))).unwrap();
+        assert!(parsed.type_expr.is_none());
+        assert_eq!(
+            parsed.custom_type_expr.unwrap().to_string(),
+            quote!(CustomType::new(7)).to_string()
+        );
+    }
+
+    #[test]
+    fn argument_custom_type_is_an_explicit_expression() {
+        let parsed = argument_attr(quote!(custom_type = CustomType)).unwrap();
+        assert!(parsed.type_expr.is_none());
+        assert_eq!(
+            parsed.custom_type_expr.unwrap().to_string(),
+            quote!(CustomType).to_string()
+        );
+    }
+
+    #[test]
+    fn type_and_custom_type_are_mutually_exclusive() {
+        for error in [
+            option_attr(quote!(type = click::INT, custom_type = CustomType)).unwrap_err(),
+            argument_attr(quote!(custom_type = CustomType, type = click::INT)).unwrap_err(),
+        ] {
+            assert!(error
+                .to_string()
+                .contains("type and custom_type are mutually exclusive"));
+        }
+    }
+
+    #[test]
+    fn string_type_aliases_are_rejected() {
+        for error in [
+            option_attr(quote!(type = "int")).unwrap_err(),
+            argument_attr(quote!(type = "int")).unwrap_err(),
+        ] {
+            assert!(error
+                .to_string()
+                .contains("explicit sealed converter expression"));
+        }
+    }
+
+    #[test]
+    fn type_name_alias_is_rejected() {
+        for error in [
+            option_attr(quote!(type_name = click::INT)).unwrap_err(),
+            argument_attr(quote!(type_name = click::INT)).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("unknown"));
+        }
+    }
+
+    #[test]
+    fn repeated_option_attributes_cannot_bypass_type_exclusion() {
+        let field: syn::Field = syn::parse_quote! {
+            #[option(type = click::INT)]
+            #[option(custom_type = CustomType)]
+            value: i64
+        };
+        let error = FieldAttr::from_attrs(&field.attrs).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("only one click parameter attribute"));
+    }
+
+    #[test]
+    fn repeated_argument_attributes_cannot_bypass_type_exclusion() {
+        let field: syn::Field = syn::parse_quote! {
+            #[argument(custom_type = CustomType)]
+            #[argument(type = click::INT)]
+            value: i64
+        };
+        let error = FieldAttr::from_attrs(&field.attrs).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("only one click parameter attribute"));
     }
 }

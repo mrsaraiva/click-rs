@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0": {
+      "ClickRs.Native": {
+        "type": "Direct",
+        "requested": "[0.1.0, 0.1.0]",
+        "resolved": "0.1.0",
+        "contentHash": "LAn3gvdHLcbfHiXQ+XL+Rqt/uLC4i/Ug+VKTvZKSM02nXWSqe6YgVG5N4ylYS9+u9KH0fSUYxfYMMVGUqgJ/Qw=="
+      }
+    }
+  }
+}

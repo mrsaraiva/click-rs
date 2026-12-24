@@ -1,0 +1,30 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ClickRs", "src/ClickRs/ClickRs.csproj", "{D906B897-70F7-4185-A5C4-F331E9B11DB4}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ClickRs.Tests", "tests/ClickRs.Tests/ClickRs.Tests.csproj", "{08DD36A0-1679-43DC-B1B3-C13EBA0C6FB5}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ClickRs.Demo", "examples/ClickRs.Demo/ClickRs.Demo.csproj", "{23438C18-1494-49E4-BFBD-47022323B478}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{D906B897-70F7-4185-A5C4-F331E9B11DB4}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D906B897-70F7-4185-A5C4-F331E9B11DB4}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D906B897-70F7-4185-A5C4-F331E9B11DB4}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D906B897-70F7-4185-A5C4-F331E9B11DB4}.Release|Any CPU.Build.0 = Release|Any CPU
+		{08DD36A0-1679-43DC-B1B3-C13EBA0C6FB5}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{08DD36A0-1679-43DC-B1B3-C13EBA0C6FB5}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{08DD36A0-1679-43DC-B1B3-C13EBA0C6FB5}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{08DD36A0-1679-43DC-B1B3-C13EBA0C6FB5}.Release|Any CPU.Build.0 = Release|Any CPU
+		{23438C18-1494-49E4-BFBD-47022323B478}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{23438C18-1494-49E4-BFBD-47022323B478}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{23438C18-1494-49E4-BFBD-47022323B478}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{23438C18-1494-49E4-BFBD-47022323B478}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal

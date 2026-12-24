@@ -21,81 +21,186 @@
 //! assert_eq!(arg.human_readable_name(), "FILENAME");
 //! ```
 
-use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::context::Context;
 use crate::error::ClickError;
 use crate::parameter::{Nargs, Parameter, ParameterConfig};
-use crate::types::{CompletionItem, StringType, TypeConverter};
+use crate::types::{
+    CompletionItem, CompletionProviderError, ParameterTypeDescriptor, ParameterTypeDescriptorError,
+    ParameterTypeLimits, StringType, StructuredTypeConverter, TypeConversionContext,
+    TypeConversionError, TypeConverter, UnsupportedParameterType,
+};
+use crate::value::{ClickValue, IntoClickValue};
 
 // =============================================================================
-// Type-erased Converter Wrapper
+// Semantic Converter Wrapper
 // =============================================================================
 
-/// A type-erased wrapper for TypeConverter that stores converted values as `Box<dyn Any>`.
-///
-/// This allows arguments to work with any TypeConverter, not just those returning String.
-pub trait AnyTypeConverter: Send + Sync {
+/// Object-safe projection of a [`TypeConverter`] into [`ClickValue`].
+pub trait ValueTypeConverter: Send + Sync {
     /// Returns the descriptive name of this type.
     fn name(&self) -> &str;
 
-    /// Convert a string value to the target type, returning as Box<dyn Any>.
-    fn convert_any(&self, value: &str) -> Result<Box<dyn Any + Send + Sync>, String>;
+    /// Convert one raw token into a semantic value.
+    fn convert_value(
+        &self,
+        value: &str,
+        context: TypeConversionContext<'_>,
+    ) -> Result<ClickValue, TypeConversionError>;
 
-    /// Convert multiple string values to the target type, returning as Box<dyn Any>.
-    ///
-    /// By default this returns a Vec of the underlying type.
-    fn convert_multi(&self, values: &[String]) -> Result<Box<dyn Any + Send + Sync>, String>;
+    /// Convert one multi-token occurrence into a semantic value.
+    fn convert_values(
+        &self,
+        values: &[String],
+        context: TypeConversionContext<'_>,
+    ) -> Result<ClickValue, TypeConversionError>;
 
     /// Returns the metavar for this type.
     fn get_metavar(&self) -> Option<String>;
 
     /// Split an environment variable value into multiple values.
-    fn split_envvar_value(&self, value: &str) -> Vec<String>;
+    fn split_envvar_value(&self, value: &str, context: TypeConversionContext<'_>) -> Vec<String>;
 
     /// Returns shell completion items for the given incomplete value.
     fn shell_complete(&self, incomplete: &str) -> Vec<CompletionItem>;
+
+    /// Return the canonical owned parameter type descriptor.
+    fn descriptor(&self) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError>;
+
+    /// Return a canonical descriptor under caller-supplied finite limits.
+    fn descriptor_with_limits(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError>;
 }
 
-impl<T> AnyTypeConverter for T
+pub(crate) struct StructuredValueTypeConverter<T>(pub(crate) T);
+
+pub(crate) struct CustomValueTypeConverter<T>(pub(crate) T);
+
+trait DescriptorAdapter {
+    fn descriptor_with_limits_impl(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError>;
+}
+
+macro_rules! impl_value_type_converter_common {
+    ($wrapper:ident) => {
+        impl<T> ValueTypeConverter for $wrapper<T>
+        where
+            T: TypeConverter + Send + Sync,
+            T::Value: IntoClickValue + Send + Sync + 'static,
+            $wrapper<T>: DescriptorAdapter,
+        {
+            fn name(&self) -> &str {
+                TypeConverter::name(&self.0)
+            }
+
+            fn convert_value(
+                &self,
+                value: &str,
+                context: TypeConversionContext<'_>,
+            ) -> Result<ClickValue, TypeConversionError> {
+                self.0
+                    .convert_with_context(value, context)?
+                    .into_click_value()
+                    .map_err(TypeConversionError::InvalidValue)
+            }
+
+            fn convert_values(
+                &self,
+                values: &[String],
+                context: TypeConversionContext<'_>,
+            ) -> Result<ClickValue, TypeConversionError> {
+                if self.0.is_composite() {
+                    return self
+                        .0
+                        .convert_many_with_context(values, context)?
+                        .into_click_value()
+                        .map_err(TypeConversionError::InvalidValue);
+                }
+                let converted = values
+                    .iter()
+                    .map(|value| {
+                        self.0
+                            .convert_with_context(value, context)?
+                            .into_click_value()
+                            .map_err(TypeConversionError::InvalidValue)
+                    })
+                    .collect::<Result<Vec<_>, TypeConversionError>>()?;
+                Ok(ClickValue::List(converted))
+            }
+
+            fn get_metavar(&self) -> Option<String> {
+                TypeConverter::get_metavar(&self.0)
+            }
+
+            fn split_envvar_value(
+                &self,
+                value: &str,
+                context: TypeConversionContext<'_>,
+            ) -> Vec<String> {
+                TypeConverter::split_envvar_value_with_context(&self.0, value, context)
+            }
+
+            fn shell_complete(&self, incomplete: &str) -> Vec<CompletionItem> {
+                TypeConverter::shell_complete(&self.0, incomplete)
+            }
+
+            fn descriptor(&self) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+                self.descriptor_with_limits(ParameterTypeLimits::default())
+            }
+
+            fn descriptor_with_limits(
+                &self,
+                limits: ParameterTypeLimits,
+            ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+                self.descriptor_with_limits_impl(limits)
+            }
+        }
+    };
+}
+
+impl<T> DescriptorAdapter for StructuredValueTypeConverter<T>
+where
+    T: StructuredTypeConverter + Send + Sync,
+    T::Value: IntoClickValue + Send + Sync + 'static,
+{
+    fn descriptor_with_limits_impl(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+        self.0.structured_descriptor_with_limits(limits)
+    }
+}
+
+impl<T> DescriptorAdapter for CustomValueTypeConverter<T>
 where
     T: TypeConverter + Send + Sync,
-    T::Value: Send + Sync + 'static,
+    T::Value: IntoClickValue + Send + Sync + 'static,
 {
-    fn name(&self) -> &str {
-        TypeConverter::name(self)
-    }
-
-    fn convert_any(&self, value: &str) -> Result<Box<dyn Any + Send + Sync>, String> {
-        self.convert(value)
-            .map(|v| Box::new(v) as Box<dyn Any + Send + Sync>)
-    }
-
-    fn convert_multi(&self, values: &[String]) -> Result<Box<dyn Any + Send + Sync>, String> {
-        let mut converted = Vec::with_capacity(values.len());
-        for value in values {
-            converted.push(self.convert(value)?);
-        }
-        Ok(Box::new(converted))
-    }
-
-    fn get_metavar(&self) -> Option<String> {
-        TypeConverter::get_metavar(self)
-    }
-
-    fn split_envvar_value(&self, value: &str) -> Vec<String> {
-        TypeConverter::split_envvar_value(self, value)
-    }
-
-    fn shell_complete(&self, incomplete: &str) -> Vec<CompletionItem> {
-        TypeConverter::shell_complete(self, incomplete)
+    fn descriptor_with_limits_impl(
+        &self,
+        limits: ParameterTypeLimits,
+    ) -> Result<ParameterTypeDescriptor, ParameterTypeDescriptorError> {
+        ParameterTypeDescriptor::try_unsupported_with_limits(
+            self.0.name(),
+            UnsupportedParameterType::CustomConverter,
+            limits,
+        )
     }
 }
 
+impl_value_type_converter_common!(StructuredValueTypeConverter);
+impl_value_type_converter_common!(CustomValueTypeConverter);
+
 /// Custom shell completion callback type for arguments.
-pub type ShellCompleteCallback = Arc<dyn Fn(&Context, &str) -> Vec<CompletionItem> + Send + Sync>;
+pub type ShellCompleteCallback = Arc<
+    dyn Fn(&Context, &str) -> Result<Vec<CompletionItem>, CompletionProviderError> + Send + Sync,
+>;
 
 // =============================================================================
 // Argument Struct
@@ -136,8 +241,8 @@ pub struct Argument {
     /// The default value (if any).
     pub default_value: Option<String>,
 
-    /// Type converter for this argument (type-erased to support any return type).
-    type_converter: Box<dyn AnyTypeConverter>,
+    /// Type converter for this argument.
+    type_converter: Box<dyn ValueTypeConverter>,
 
     /// Custom shell completion callback.
     shell_complete_callback: Option<ShellCompleteCallback>,
@@ -181,35 +286,32 @@ impl Argument {
     }
 
     /// Get the type converter for this argument.
-    pub fn type_converter(&self) -> &dyn AnyTypeConverter {
+    pub fn type_converter(&self) -> &dyn ValueTypeConverter {
         self.type_converter.as_ref()
     }
 
-    /// Convert a string value using this argument's type converter.
-    /// Returns the converted value as a boxed Any type.
-    pub fn convert_any(&self, value: &str) -> Result<Box<dyn Any + Send + Sync>, String> {
-        self.type_converter.convert_any(value)
-    }
-
-    /// Convert a string value using this argument's type converter.
-    /// This is a convenience method that attempts to downcast to String.
-    /// For non-String types, use `convert_any` instead.
-    pub fn convert(&self, value: &str) -> Result<String, String> {
-        let any_val = self.type_converter.convert_any(value)?;
-        any_val.downcast::<String>().map(|v| *v).map_err(|_| {
-            "Type conversion returned non-String value; use convert_any() instead".to_string()
-        })
+    /// Convert one raw token using this argument's type converter.
+    pub fn convert_value(
+        &self,
+        value: &str,
+        context: TypeConversionContext<'_>,
+    ) -> Result<ClickValue, TypeConversionError> {
+        self.type_converter.convert_value(value, context)
     }
 
     /// Get shell completions for this argument.
     ///
     /// If a custom shell_complete callback is set, it will be used.
     /// Otherwise, completions from the type converter are returned.
-    pub fn get_completions(&self, ctx: &Context, incomplete: &str) -> Vec<CompletionItem> {
+    pub fn get_completions(
+        &self,
+        ctx: &Context,
+        incomplete: &str,
+    ) -> Result<Vec<CompletionItem>, CompletionProviderError> {
         if let Some(ref callback) = self.shell_complete_callback {
             callback(ctx, incomplete)
         } else {
-            self.type_converter.shell_complete(incomplete)
+            Ok(self.type_converter.shell_complete(incomplete))
         }
     }
 
@@ -363,7 +465,7 @@ impl Parameter for Argument {
 pub struct ArgumentBuilder {
     config: ParameterConfig,
     default_value: Option<String>,
-    type_converter: Option<Box<dyn AnyTypeConverter>>,
+    type_converter: Option<Box<dyn ValueTypeConverter>>,
     /// Track if the user explicitly set required
     required_explicitly_set: bool,
     /// Custom shell completion callback
@@ -436,11 +538,7 @@ impl ArgumentBuilder {
     /// Set a callback invoked after conversion.
     pub fn callback<F>(mut self, callback: F) -> Self
     where
-        F: Fn(
-                &Context,
-                &dyn Parameter,
-                Arc<dyn Any + Send + Sync>,
-            ) -> Result<Arc<dyn Any + Send + Sync>, ClickError>
+        F: Fn(&Context, &dyn Parameter, ClickValue) -> Result<ClickValue, ClickError>
             + Send
             + Sync
             + 'static,
@@ -461,31 +559,45 @@ impl ArgumentBuilder {
     /// Set the type converter for this argument.
     ///
     /// By default, arguments use `STRING` which passes values through unchanged.
-    /// This method accepts any TypeConverter - the converted value will be stored
-    /// as `Box<dyn Any>` in the context and can be retrieved with `ctx.get_param::<T>()`.
+    /// The converter result must project into the closed [`ClickValue`] model.
     ///
     /// # Example
     ///
     /// ```
     /// use click::argument::Argument;
-    /// use click::types::{INT, FileType};
+    /// use click::types::INT;
     ///
     /// // Integer argument
     /// let count = Argument::new("count")
     ///     .type_(INT)
     ///     .build();
     ///
-    /// // File argument (opens the file)
-    /// let input = Argument::new("input")
-    ///     .type_(FileType::new())
-    ///     .build();
     /// ```
     pub fn type_<T>(mut self, type_: T) -> Self
     where
-        T: TypeConverter + Send + Sync + 'static,
-        T::Value: Send + Sync + 'static,
+        T: StructuredTypeConverter + Send + Sync + 'static,
+        T::Value: IntoClickValue + Send + Sync + 'static,
     {
-        self.type_converter = Some(Box::new(type_));
+        if type_.is_composite() {
+            self.config.nargs = Nargs::Count(type_.arity());
+        }
+        self.type_converter = Some(Box::new(StructuredValueTypeConverter(type_)));
+        self
+    }
+
+    /// Set an application-defined Rust converter.
+    ///
+    /// Its execution semantics remain available to Rust, while its structured
+    /// descriptor is always the closed custom-converter variant.
+    pub fn custom_type<T>(mut self, type_: T) -> Self
+    where
+        T: TypeConverter + Send + Sync + 'static,
+        T::Value: IntoClickValue + Send + Sync + 'static,
+    {
+        if type_.is_composite() {
+            self.config.nargs = Nargs::Count(type_.arity());
+        }
+        self.type_converter = Some(Box::new(CustomValueTypeConverter(type_)));
         self
     }
 
@@ -503,16 +615,19 @@ impl ArgumentBuilder {
     /// let arg = Argument::new("filename")
     ///     .shell_complete(|_ctx, incomplete| {
     ///         // Return file completions matching the prefix
-    ///         vec![
+    ///         Ok(vec![
     ///             CompletionItem::new(format!("{}.txt", incomplete)),
     ///             CompletionItem::new(format!("{}.md", incomplete)),
-    ///         ]
+    ///         ])
     ///     })
     ///     .build();
     /// ```
     pub fn shell_complete<F>(mut self, callback: F) -> Self
     where
-        F: Fn(&Context, &str) -> Vec<CompletionItem> + Send + Sync + 'static,
+        F: Fn(&Context, &str) -> Result<Vec<CompletionItem>, CompletionProviderError>
+            + Send
+            + Sync
+            + 'static,
     {
         self.shell_complete_callback = Some(Arc::new(callback));
         self
@@ -580,8 +695,9 @@ impl ArgumentBuilder {
         }
 
         // Use STRING type by default
-        let type_converter: Box<dyn AnyTypeConverter> =
-            self.type_converter.unwrap_or_else(|| Box::new(StringType));
+        let type_converter: Box<dyn ValueTypeConverter> = self
+            .type_converter
+            .unwrap_or_else(|| Box::new(StructuredValueTypeConverter(StringType)));
 
         Argument {
             config: self.config,
@@ -599,6 +715,15 @@ impl ArgumentBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn conversion_context(context: &Context) -> TypeConversionContext<'_> {
+        TypeConversionContext::new(
+            context.logical_cwd(),
+            context.host().filesystem().map(Arc::as_ref),
+            context.path_byte_limit(),
+        )
+        .expect("default context has a valid path-byte limit")
+    }
 
     #[test]
     fn test_argument_creation_defaults() {
@@ -765,12 +890,13 @@ mod tests {
     }
 
     #[test]
-    fn test_argument_convert() {
+    fn test_argument_convert_value() {
         let arg = Argument::new("text").build();
+        let context = Context::new();
 
-        let result = arg.convert("hello world");
+        let result = arg.convert_value("hello world", conversion_context(&context));
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), "hello world");
+        assert_eq!(result.unwrap(), ClickValue::String("hello world".into()));
     }
 
     #[test]
@@ -813,16 +939,11 @@ mod tests {
         use crate::types::INT;
 
         let arg = Argument::new("count").type_(INT).build();
+        let context = Context::new();
 
-        // Convert using convert_any
-        let result = arg.convert_any("42");
+        let result = arg.convert_value("42", conversion_context(&context));
         assert!(result.is_ok());
-
-        // Downcast to i64
-        let boxed = result.unwrap();
-        let value = boxed.downcast_ref::<i64>();
-        assert!(value.is_some());
-        assert_eq!(*value.unwrap(), 42i64);
+        assert_eq!(result.unwrap(), ClickValue::I64(42));
     }
 
     #[test]
@@ -830,8 +951,9 @@ mod tests {
         use crate::types::INT;
 
         let arg = Argument::new("count").type_(INT).build();
+        let context = Context::new();
 
-        let result = arg.convert_any("not-a-number");
+        let result = arg.convert_value("not-a-number", conversion_context(&context));
         assert!(result.is_err());
     }
 
@@ -840,30 +962,24 @@ mod tests {
         use crate::types::FLOAT;
 
         let arg = Argument::new("value").type_(FLOAT).build();
+        let context = Context::new();
 
-        let result = arg.convert_any("3.14");
+        let result = arg.convert_value("2.75", conversion_context(&context));
         assert!(result.is_ok());
-
-        let boxed = result.unwrap();
-        let value = boxed.downcast_ref::<f64>();
-        assert!(value.is_some());
-        assert!((value.unwrap() - 3.14).abs() < 0.001);
+        assert!((result.unwrap().as_f64().unwrap() - 2.75).abs() < 0.001);
     }
 
     #[test]
     fn test_argument_with_path_type() {
         use crate::types::PathType;
-        use std::path::PathBuf;
+        let arg = Argument::new("path")
+            .type_(PathType::new().readable(false))
+            .build();
+        let context = Context::new();
 
-        let arg = Argument::new("path").type_(PathType::new()).build();
-
-        let result = arg.convert_any("/some/path");
+        let result = arg.convert_value("/some/path", conversion_context(&context));
         assert!(result.is_ok());
-
-        let boxed = result.unwrap();
-        let value = boxed.downcast_ref::<PathBuf>();
-        assert!(value.is_some());
-        assert_eq!(*value.unwrap(), PathBuf::from("/some/path"));
+        assert_eq!(result.unwrap(), ClickValue::String("/some/path".into()));
     }
 
     #[test]
@@ -873,38 +989,58 @@ mod tests {
         let arg = Argument::new("format")
             .type_(Choice::new(["json", "xml", "yaml"]))
             .build();
+        let context = Context::new();
 
-        let result = arg.convert_any("json");
+        let result = arg.convert_value("json", conversion_context(&context));
         assert!(result.is_ok());
-
-        let boxed = result.unwrap();
-        let value = boxed.downcast_ref::<String>();
-        assert!(value.is_some());
-        assert_eq!(value.unwrap(), "json");
+        assert_eq!(result.unwrap(), ClickValue::String("json".into()));
 
         // Invalid choice
-        let result = arg.convert_any("csv");
+        let result = arg.convert_value("csv", conversion_context(&context));
         assert!(result.is_err());
     }
 
     #[test]
-    fn test_argument_string_convert_fallback() {
-        // The convert() method should still work for String types
-        let arg = Argument::new("text").build();
-        let result = arg.convert("hello");
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), "hello");
+    fn test_multi_conversion_uses_closed_container_values() {
+        let arg = Argument::new("names").multiple().build();
+        let context = Context::new();
+        let value = arg
+            .type_converter()
+            .convert_values(
+                &["first".into(), "second".into()],
+                conversion_context(&context),
+            )
+            .unwrap();
+        assert_eq!(
+            value,
+            ClickValue::List(vec!["first".into(), "second".into()])
+        );
+
+        let tuple = Argument::new("pair")
+            .type_(crate::types::TupleType::new(["string", "int"]).unwrap())
+            .build();
+        assert_eq!(tuple.nargs(), Nargs::Count(2));
+        let value = tuple
+            .type_converter()
+            .convert_values(&["age".into(), "42".into()], conversion_context(&context))
+            .unwrap();
+        assert_eq!(
+            value,
+            ClickValue::Tuple(vec!["age".into(), ClickValue::I64(42)])
+        );
     }
 
     #[test]
-    fn test_argument_convert_non_string_returns_error() {
+    fn test_argument_conversion_preserves_non_string_tag() {
         use crate::types::INT;
 
-        // When using convert() on non-String type, it should return an error
         let arg = Argument::new("count").type_(INT).build();
-        let result = arg.convert("42");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("non-String"));
+        let context = Context::new();
+        assert_eq!(
+            arg.convert_value("42", conversion_context(&context))
+                .unwrap(),
+            ClickValue::I64(42)
+        );
     }
 
     // =========================================================================
@@ -917,21 +1053,45 @@ mod tests {
 
         let arg = Argument::new("filename")
             .shell_complete(|_ctx, incomplete| {
-                vec![
+                Ok(vec![
                     CompletionItem::new(format!("{}.txt", incomplete)),
                     CompletionItem::new(format!("{}.md", incomplete)),
-                ]
+                ])
             })
             .build();
 
         assert!(arg.has_shell_complete_callback());
 
         let ctx = ContextBuilder::new().build();
-        let completions = arg.get_completions(&ctx, "test");
+        let completions = arg.get_completions(&ctx, "test").unwrap();
 
         assert_eq!(completions.len(), 2);
         assert_eq!(completions[0].value, "test.txt");
         assert_eq!(completions[1].value, "test.md");
+    }
+
+    #[test]
+    fn test_argument_shell_complete_propagates_typed_failure() {
+        use crate::context::ContextBuilder;
+
+        let arg = Argument::new("filename")
+            .shell_complete(|_, _| {
+                Err(CompletionProviderError::FilesystemDenied {
+                    stable_code: 17,
+                    message: "sandbox denied".into(),
+                })
+            })
+            .build();
+        let error = arg
+            .get_completions(&ContextBuilder::new().build(), "file")
+            .unwrap_err();
+        assert_eq!(
+            error,
+            CompletionProviderError::FilesystemDenied {
+                stable_code: 17,
+                message: "sandbox denied".into(),
+            }
+        );
     }
 
     #[test]
@@ -947,7 +1107,7 @@ mod tests {
         assert!(!arg.has_shell_complete_callback());
 
         let ctx = ContextBuilder::new().build();
-        let completions = arg.get_completions(&ctx, "j");
+        let completions = arg.get_completions(&ctx, "j").unwrap();
 
         assert_eq!(completions.len(), 1);
         assert_eq!(completions[0].value, "json");
@@ -961,11 +1121,11 @@ mod tests {
         // Custom callback should override type's completions
         let arg = Argument::new("format")
             .type_(Choice::new(["json", "xml", "yaml"]))
-            .shell_complete(|_ctx, _incomplete| vec![CompletionItem::new("custom")])
+            .shell_complete(|_ctx, _incomplete| Ok(vec![CompletionItem::new("custom")]))
             .build();
 
         let ctx = ContextBuilder::new().build();
-        let completions = arg.get_completions(&ctx, "j");
+        let completions = arg.get_completions(&ctx, "j").unwrap();
 
         // Should use custom callback, not Choice completions
         assert_eq!(completions.len(), 1);
@@ -982,7 +1142,7 @@ mod tests {
         assert!(!arg.has_shell_complete_callback());
 
         let ctx = ContextBuilder::new().build();
-        let completions = arg.get_completions(&ctx, "test");
+        let completions = arg.get_completions(&ctx, "test").unwrap();
 
         assert!(completions.is_empty());
     }
@@ -996,12 +1156,15 @@ mod tests {
             .shell_complete(|ctx, incomplete| {
                 // Use info_name from context in completion
                 let prefix = ctx.info_name().unwrap_or("default");
-                vec![CompletionItem::new(format!("{}_{}", prefix, incomplete))]
+                Ok(vec![CompletionItem::new(format!(
+                    "{}_{}",
+                    prefix, incomplete
+                ))])
             })
             .build();
 
         let ctx = ContextBuilder::new().info_name("myapp").build();
-        let completions = arg.get_completions(&ctx, "test");
+        let completions = arg.get_completions(&ctx, "test").unwrap();
 
         assert_eq!(completions.len(), 1);
         assert_eq!(completions[0].value, "myapp_test");
