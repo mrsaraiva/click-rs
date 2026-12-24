@@ -46,7 +46,14 @@ if [[ -n ${CLICK_FFI_LIBRARY_DIR:-} ]]; then
     ffi_library_dir=$CLICK_FFI_LIBRARY_DIR
 else
     cargo build --manifest-path "$repo_root/ffi/Cargo.toml"
-    ffi_library_dir="$repo_root/target/debug/deps"
+    if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
+        resolved_target="$repo_root/target"
+    elif [[ "$CARGO_TARGET_DIR" = /* ]]; then
+        resolved_target="$CARGO_TARGET_DIR"
+    else
+        resolved_target="$repo_root/$CARGO_TARGET_DIR"
+    fi
+    ffi_library_dir="$resolved_target/debug"
 fi
 [[ -f "$ffi_library_dir/libclick_ffi.so" ]]
 

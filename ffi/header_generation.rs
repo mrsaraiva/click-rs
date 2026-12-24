@@ -449,7 +449,9 @@ pub fn generate(crate_dir: &Path) -> Vec<u8> {
 }
 
 pub fn ensure_matches(canonical: &[u8], generated: &[u8]) -> Result<(), &'static str> {
-    if canonical == generated {
+    let normalize =
+        |bytes: &[u8]| -> Vec<u8> { bytes.iter().copied().filter(|&b| b != b'\r').collect() };
+    if normalize(canonical) == normalize(generated) {
         Ok(())
     } else {
         Err("ffi/include/click.h has drifted from the Rust ABI")

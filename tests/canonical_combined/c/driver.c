@@ -162,7 +162,7 @@ int main(int argc, char **argv) {
     assert(click_invocation_result_event_count(result, &event_count) == CLICK_OK);
     ClickBuffer stdout_bytes = {NULL, 0};
     ClickBuffer stderr_bytes = {NULL, 0};
-    ClickBuffer result_snapshot = {NULL, 0};
+    ClickRenderArtifact result_snapshot = {0};
     if (malformed) {
         assert(click_invocation_result_snapshot(result, &result_snapshot) == CLICK_OK);
         assert(click_invocation_result_copy_stdout(result, &stdout_bytes) ==
@@ -235,7 +235,7 @@ int main(int argc, char **argv) {
         putchar('"');
     }
     printf(",\"snapshot_hex\":\"");
-    print_hex(result_snapshot.data, result_snapshot.len);
+    print_hex(result_snapshot.bytes.data, result_snapshot.bytes.len);
     printf("\",\"pending_render_slot\":%s,\"events\":[", malformed ? "true" : "false");
     for (uint64_t index = 0; index < event_count; ++index) {
         if (index != 0) {
@@ -262,7 +262,7 @@ int main(int argc, char **argv) {
     free(events);
     click_buffer_free(&stdout_bytes);
     click_buffer_free(&stderr_bytes);
-    click_buffer_free(&result_snapshot);
+    click_render_artifact_destroy(&result_snapshot);
     click_buffer_free(&graph_snapshot);
     return 0;
 }

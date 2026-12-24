@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-23
+
+### Fixed
+- Build `click-ffi` before `native_smoke` tests in CI, bump parity Python to
+  3.12, normalize CRLF line endings in `ffi/header_generation.rs` for Windows
+  builds, fix `tools/canonical_combined/run.sh` library path lookup, and update
+  `tests/canonical_combined/c/driver.c` to `ClickRenderArtifact`.
+
 ## [2.0.0] - 2026-12-23
 
 ### Added
