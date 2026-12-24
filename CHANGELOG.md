@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.4] - 2026-12-23
+
+### Fixed
+- Allow deprecated `AtomicU64::fetch_update` in `ffi/src/callback.rs` for
+  MSRV 1.85 compatibility while keeping `clippy -D warnings` green on newer
+  Rust toolchains.
+- Build `click-ffi --features fault-injection` before running its native smoke
+  test in `.github/workflows/release.yml`.
+
 ## [2.0.3] - 2026-12-23
 
 ### Fixed

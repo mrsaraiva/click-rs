@@ -250,6 +250,7 @@ impl CallbackAdapter {
             .gate
             .lock()
             .map_err(|_| callback_error("foreign callback serialization gate is unavailable"))?;
+        #[allow(deprecated)]
         let generation = self
             .next_generation
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -460,6 +461,7 @@ pub unsafe extern "C" fn click_callback_adapter_new(
         return CLICK_ERROR_INVALID_ARGUMENT;
     }
     contain_panic(|| {
+        #[allow(deprecated)]
         let id = match NEXT_ADAPTER_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
         }) {
