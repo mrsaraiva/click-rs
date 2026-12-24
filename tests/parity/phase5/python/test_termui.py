@@ -27,7 +27,8 @@ def test_style_and_strip():
     print("=== Style / Strip ANSI ===")
     styled = click.style("Hello", fg="red", bold=True)
     stripped = click.termui.strip_ansi(styled)
-    print(f"  has_ansi: {str('\\x1b[' in styled or '\x1b[' in styled).lower()}")
+    has_ansi = "\\x1b[" in styled or "\x1b[" in styled
+    print(f"  has_ansi: {str(has_ansi).lower()}")
     print(f"  stripped: {stripped!r}")
 
 

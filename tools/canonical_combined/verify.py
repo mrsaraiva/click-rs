@@ -160,7 +160,8 @@ def validate_ffi(record: dict[str, Any], adapter: str) -> None:
     result = record.get("result")
     if not isinstance(result, dict) or result.get("run") != "main":
         fail(f"{adapter}: malformed result")
-    if result.get("pending_render_slot") is True:
+    pending_render_slot = result.get("pending_render_slot")
+    if pending_render_slot is True or isinstance(pending_render_slot, dict):
         if result.get("stdout_hex") is not None:
             fail(f"{adapter}: unresolved result advertised derived stdout")
     else:
