@@ -16,20 +16,31 @@ fn run(command: &mut Command) {
 }
 
 fn library_dir() -> PathBuf {
-    let deps = std::env::current_exe()
-        .expect("current test executable")
-        .parent()
-        .expect("deps directory")
-        .to_path_buf();
-    if deps.join("libclick_ffi.so").is_file() {
-        return deps;
-    }
-    if let Some(profile) = deps.parent() {
-        if profile.join("libclick_ffi.so").is_file() {
-            return profile.to_path_buf();
+    let exe = std::env::current_exe().expect("current test executable");
+    for ancestor in exe.ancestors().skip(1) {
+        if ancestor.join("libclick_ffi.so").is_file() {
+            return ancestor.to_path_buf();
+        }
+        let deps = ancestor.join("deps");
+        if deps.join("libclick_ffi.so").is_file() {
+            return deps;
         }
     }
-    deps
+    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        let debug = PathBuf::from(target_dir).join("debug");
+        if debug.join("libclick_ffi.so").is_file() {
+            return debug;
+        }
+        let deps = debug.join("deps");
+        if deps.join("libclick_ffi.so").is_file() {
+            return deps;
+        }
+    }
+    let manifest_debug = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/debug");
+    if manifest_debug.join("libclick_ffi.so").is_file() {
+        return manifest_debug;
+    }
+    exe.parent().expect("test executable parent").to_path_buf()
 }
 
 fn compile_and_run(

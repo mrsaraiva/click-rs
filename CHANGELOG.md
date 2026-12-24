@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.3] - 2026-12-23
+
+### Fixed
+- Walk executable ancestors (and check `CARGO_TARGET_DIR` / workspace
+  `target/debug`) in `ffi/tests/native_smoke.rs` to support Cargo's new
+  per-crate `build/<pkg>/<hash>/out/` layout on GitHub Actions.
+
 ## [2.0.2] - 2026-12-23
 
 ### Fixed
