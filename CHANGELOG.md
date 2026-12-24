@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-23
+
+### Fixed
+- Look in the Cargo profile directory (`target/debug/`) as well as `deps/` for
+  `libclick_ffi.so` in `ffi/tests/native_smoke.rs` so fresh CI runners pass.
+
 ## [2.0.1] - 2026-12-23
 
 ### Fixed

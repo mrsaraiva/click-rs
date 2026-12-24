@@ -16,11 +16,20 @@ fn run(command: &mut Command) {
 }
 
 fn library_dir() -> PathBuf {
-    std::env::current_exe()
+    let deps = std::env::current_exe()
         .expect("current test executable")
         .parent()
         .expect("deps directory")
-        .to_path_buf()
+        .to_path_buf();
+    if deps.join("libclick_ffi.so").is_file() {
+        return deps;
+    }
+    if let Some(profile) = deps.parent() {
+        if profile.join("libclick_ffi.so").is_file() {
+            return profile.to_path_buf();
+        }
+    }
+    deps
 }
 
 fn compile_and_run(
